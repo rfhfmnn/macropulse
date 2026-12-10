@@ -1,0 +1,51 @@
+name: Daily MacroPulse Digest
+
+on:
+  schedule:
+    # 11:00 UTC = 08:00 AM ART (Argentina / Córdoba, UTC-3)
+    - cron: "0 11 * * *"
+  workflow_dispatch:
+    inputs:
+      max_articles:
+        description: "Maximum number of deduplicated macro articles to ingest"
+        required: false
+        default: "10"
+      no_telegram:
+        description: "Skip Telegram delivery (true/false)"
+        required: false
+        default: "false"
+
+jobs:
+  daily-digest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync Python dependencies
+        run: uv sync --frozen
+
+      - name: Run daily MacroPulse pipeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          MAX_ARTICLES="${{ github.event.inputs.max_articles || '10' }}"
+          EXTRA_FLAGS=""
+          if [ "${{ github.event.inputs.no_telegram }}" = "true" ]; then
+            EXTRA_FLAGS="--no-telegram"
+          fi
+          uv run python -m src.daily --max-articles "$MAX_ARTICLES" $EXTRA_FLAGS
+
+      - name: Upload daily output artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macropulse-daily-output
+          path: output/
+          retention-days: 14

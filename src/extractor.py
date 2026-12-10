@@ -1,9 +1,12 @@
-"""Gemini API client initialization and minimal text generation helper."""
+"""Gemini API client initialization, text generation, and structured extraction."""
 
 import os
 
 from dotenv import load_dotenv
 from google import genai
+
+from src.prompts import SYSTEM_PROMPT, build_extraction_prompt
+from src.schemas import EconomicNewsExtraction
 
 DEFAULT_MODEL: str = "gemini-3.8-flash"
 API_KEY_ENV_VAR: str = "GEMINI_API_KEY"
@@ -74,3 +77,47 @@ def generate_text(
         raise ValueError("Gemini API interaction returned no text output.")
 
     return interaction.output_text
+
+
+def extract_news(
+    raw_text: str,
+    client: genai.Client | None = None,
+    model: str = DEFAULT_MODEL,
+) -> EconomicNewsExtraction:
+    """Extract a strictly validated economic news record from raw article text.
+
+    Args:
+        raw_text: Raw plain-text content of an economic news article.
+        client: Optional pre-configured ``genai.Client``. If omitted, a client
+            is created via ``create_client()``.
+        model: Gemini model identifier to target. Defaults to ``DEFAULT_MODEL``.
+
+    Returns:
+        A validated ``EconomicNewsExtraction`` instance parsed from the model's
+        structured JSON response.
+
+    Raises:
+        ValueError: If ``raw_text`` is empty/whitespace-only or if the model
+            returns ``None`` or blank text output.
+        pydantic.ValidationError: If the returned JSON is malformed or violates
+            the ``EconomicNewsExtraction`` schema.
+    """
+    prompt = build_extraction_prompt(raw_text)
+    active_client = client if client is not None else create_client()
+
+    interaction = active_client.interactions.create(
+        model=model,
+        input=prompt,
+        system_instruction=SYSTEM_PROMPT,
+        response_format={
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": EconomicNewsExtraction.model_json_schema(),
+        },
+    )
+
+    output_text = interaction.output_text
+    if output_text is None or not output_text.strip():
+        raise ValueError("Gemini API interaction returned empty or missing JSON output.")
+
+    return EconomicNewsExtraction.model_validate_json(output_text)

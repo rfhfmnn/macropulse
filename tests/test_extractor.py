@@ -1,12 +1,16 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from dotenv import load_dotenv as real_load_dotenv
+from pydantic import ValidationError
 
 from src import extractor
-from src.extractor import DEFAULT_MODEL, create_client, generate_text
+from src.extractor import DEFAULT_MODEL, create_client, extract_news, generate_text
+from src.prompts import SYSTEM_PROMPT, build_extraction_prompt
+from src.schemas import EconomicIndicator, EconomicNewsExtraction
 
 
 def test_default_model_is_gemini_3_8_flash() -> None:
@@ -169,3 +173,199 @@ def test_generate_text_raises_value_error_when_output_text_is_none() -> None:
 
     with pytest.raises(ValueError, match="no text output"):
         generate_text("Hello Gemini", client=mock_client)
+
+
+def test_extract_news_returns_validated_model_and_passes_expected_sdk_args() -> None:
+    raw_article = (
+        "COOKIE BANNER | SUBSCRIBE NOW\n"
+        "Federal Reserve Holds Rates Steady at 5.25% in May 2025\n"
+        "Published 2025-05-07. The Federal Reserve kept its benchmark interest rate at 5.25%."
+    )
+    payload = {
+        "headline": "Federal Reserve Holds Rates Steady at 5.25% in May 2025",
+        "publication_date": "2025-05-07",
+        "entities": ["Federal Reserve"],
+        "indicators": [
+            {
+                "name": "Interest Rate",
+                "value": "5.25%",
+                "unit": "%",
+                "period": "May 2025",
+            }
+        ],
+        "sentiment": "neutral",
+        "summary": "The Federal Reserve kept its benchmark interest rate unchanged at 5.25%.",
+    }
+    mock_client = MagicMock()
+    mock_client.interactions.create.return_value = SimpleNamespace(
+        output_text=json.dumps(payload)
+    )
+
+    result = extract_news(raw_article, client=mock_client)
+
+    assert isinstance(result, EconomicNewsExtraction)
+    assert result == EconomicNewsExtraction(
+        headline="Federal Reserve Holds Rates Steady at 5.25% in May 2025",
+        publication_date="2025-05-07",
+        entities=["Federal Reserve"],
+        indicators=[
+            EconomicIndicator(
+                name="Interest Rate",
+                value="5.25%",
+                unit="%",
+                period="May 2025",
+            )
+        ],
+        sentiment="neutral",
+        summary="The Federal Reserve kept its benchmark interest rate unchanged at 5.25%.",
+    )
+    mock_client.interactions.create.assert_called_once_with(
+        model=DEFAULT_MODEL,
+        input=build_extraction_prompt(raw_article),
+        system_instruction=SYSTEM_PROMPT,
+        response_format={
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": EconomicNewsExtraction.model_json_schema(),
+        },
+    )
+
+
+def test_extract_news_supports_custom_model_and_default_client_factory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_article = "Inflation cooled to 2.8% year-over-year."
+    payload = {
+        "headline": "Inflation Cools to 2.8%",
+        "publication_date": None,
+        "entities": [],
+        "indicators": [{"name": "Inflation", "value": "2.8%"}],
+        "sentiment": "positive",
+        "summary": "Annual inflation eased to 2.8%.",
+    }
+    mock_client = MagicMock()
+    mock_client.interactions.create.return_value = SimpleNamespace(
+        output_text=json.dumps(payload)
+    )
+    mock_create_client = MagicMock(return_value=mock_client)
+    monkeypatch.setattr(extractor, "create_client", mock_create_client)
+
+    result = extract_news(raw_article, model="gemini-4-argon")
+
+    assert result.headline == "Inflation Cools to 2.8%"
+    assert result.publication_date is None
+    mock_create_client.assert_called_once_with()
+    mock_client.interactions.create.assert_called_once_with(
+        model="gemini-4-argon",
+        input=build_extraction_prompt(raw_article),
+        system_instruction=SYSTEM_PROMPT,
+        response_format={
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": EconomicNewsExtraction.model_json_schema(),
+        },
+    )
+
+
+@pytest.mark.parametrize("empty_raw_text", ["", " ", "   ", "\n\t  ", "\r\n\t "])
+def test_extract_news_raises_value_error_on_empty_raw_text_without_calling_client(
+    empty_raw_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_client = MagicMock()
+    mock_create_client = MagicMock()
+    monkeypatch.setattr(extractor, "create_client", mock_create_client)
+
+    with pytest.raises(ValueError, match="empty or whitespace-only"):
+        extract_news(empty_raw_text, client=mock_client)
+
+    with pytest.raises(ValueError, match="empty or whitespace-only"):
+        extract_news(empty_raw_text)
+
+    mock_client.interactions.create.assert_not_called()
+    mock_create_client.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_output_text", [None, "", " ", "   \n\t  "])
+def test_extract_news_raises_value_error_when_output_text_is_none_or_blank(
+    bad_output_text: str | None,
+) -> None:
+    mock_client = MagicMock()
+    mock_client.interactions.create.return_value = SimpleNamespace(
+        output_text=bad_output_text
+    )
+
+    with pytest.raises(ValueError, match="empty or missing JSON output"):
+        extract_news("Central bank released quarterly inflation report.", client=mock_client)
+
+
+@pytest.mark.parametrize(
+    "malformed_json",
+    [
+        "{not valid json",
+        '{"headline": "Truncated"',
+        "Here is your JSON: {}",
+    ],
+)
+def test_extract_news_raises_validation_error_on_malformed_json(
+    malformed_json: str,
+) -> None:
+    mock_client = MagicMock()
+    mock_client.interactions.create.return_value = SimpleNamespace(
+        output_text=malformed_json
+    )
+
+    with pytest.raises(ValidationError):
+        extract_news("GDP grew 1.4% in Q1.", client=mock_client)
+
+
+@pytest.mark.parametrize(
+    "invalid_payload",
+    [
+        # Missing required headline
+        {
+            "publication_date": "2025-05-07",
+            "entities": ["ECB"],
+            "indicators": [],
+            "sentiment": "neutral",
+            "summary": "ECB kept policy unchanged.",
+        },
+        # Invalid sentiment literal
+        {
+            "headline": "ECB Holds Rates",
+            "publication_date": "2025-05-07",
+            "entities": ["ECB"],
+            "indicators": [],
+            "sentiment": "bullish",
+            "summary": "ECB kept policy unchanged.",
+        },
+        # Invalid publication_date format
+        {
+            "headline": "ECB Holds Rates",
+            "publication_date": "07/05/2025",
+            "entities": ["ECB"],
+            "indicators": [],
+            "sentiment": "neutral",
+            "summary": "ECB kept policy unchanged.",
+        },
+        # Blank summary
+        {
+            "headline": "ECB Holds Rates",
+            "publication_date": None,
+            "entities": [],
+            "indicators": [],
+            "sentiment": "neutral",
+            "summary": "   ",
+        },
+    ],
+)
+def test_extract_news_raises_validation_error_on_schema_violation(
+    invalid_payload: dict,
+) -> None:
+    mock_client = MagicMock()
+    mock_client.interactions.create.return_value = SimpleNamespace(
+        output_text=json.dumps(invalid_payload)
+    )
+
+    with pytest.raises(ValidationError):
+        extract_news("ECB kept policy unchanged.", client=mock_client)

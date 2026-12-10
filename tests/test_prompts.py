@@ -23,6 +23,7 @@ def test_system_prompt_is_non_empty_and_covers_core_rules() -> None:
     assert "never invent" in lowered
     assert "null" in lowered
     assert "empty list" in lowered
+    assert "spanish" in lowered
 
 
 def test_build_extraction_prompt_strips_outer_whitespace_and_adds_delimiters() -> None:

@@ -11,7 +11,7 @@ Follow these rules carefully:
    - Return null for optional scalar fields when the source text does not provide them (for example, publication_date when no exact date is stated, or an indicator's unit or period when omitted).
    - Return an empty list ([]) for list fields (such as entities or indicators) when none are mentioned in the main article.
 4. Format publication_date strictly as ISO YYYY-MM-DD when a full calendar date is present in the article; otherwise return null.
-5. Keep the summary concise, neutral, and strictly factual based only on the main article.
+5. Always write the summary in Spanish (castellano), keeping it concise, neutral, and strictly factual based only on the main article.
 """
 
 ARTICLE_START_DELIMITER: str = "<article>"

@@ -37,6 +37,10 @@ DEFAULT_TELEGRAM_UPLOAD_TIMEOUT_SECONDS: float = 30.0
 
 _URL_RE = re.compile(r"https?://\S+")
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\(https?://[^)]+\)")
+_MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$")
+_MD_BULLET_RE = re.compile(r"^(\s*)\*\s+")
+_MD_ITALIC_RE = re.compile(r"(?<!\*)\*(?!\*)([^*\n]+?)(?<!\*)\*(?!\*)")
+_MD_BOLD_RE = re.compile(r"\*\*([^*\n]+?)\*\*")
 _PDF_CHAR_REPLACEMENTS: dict[str, str] = {
     "\u2014": "-",  # em dash
     "\u2013": "-",  # en dash
@@ -136,13 +140,18 @@ def format_telegram_synthesis(
     run_date: date,
     article_count: int,
 ) -> str:
-    """Format a concise, link-free executive synthesis message for Telegram."""
-    # Replace markdown links [label](url) with just label, then remove any bare URLs.
+    """Format a concise, link-free plain-text executive synthesis message for Telegram."""
+    # Replace markdown links [label](url) with just label, remove bare URLs, and strip raw markdown syntax.
     no_md_links = _MARKDOWN_LINK_RE.sub(r"\1", synthesis)
-    cleaned_lines = [
-        re.sub(r"[ \t]{2,}", " ", _URL_RE.sub("", line)).rstrip()
-        for line in no_md_links.strip().splitlines()
-    ]
+    cleaned_lines: list[str] = []
+    for line in no_md_links.strip().splitlines():
+        line = _URL_RE.sub("", line)
+        line = _MD_HEADING_RE.sub(r"\1", line)
+        line = _MD_BULLET_RE.sub(r"\1- ", line)
+        line = _MD_BOLD_RE.sub(r"\1", line)
+        line = _MD_ITALIC_RE.sub(r"\1", line)
+        cleaned_lines.append(re.sub(r"[ \t]{2,}", " ", line).rstrip())
+
     cleaned_synthesis = "\n".join(cleaned_lines).strip()
     return (
         f"MacroPulse — Síntesis Económica ({run_date.isoformat()})\n"
@@ -160,6 +169,25 @@ def _pdf_safe_text(text: str) -> str:
     return normalized.encode("latin-1", errors="ignore").decode("latin-1")
 
 
+def _markdown_to_fpdf(text: str) -> str:
+    """Convert standard Markdown bold/italic/bullets/headings to fpdf2 markdown syntax.
+
+    ``fpdf2`` renders ``**bold**`` as bold and ``__italic__`` as italic when
+    ``markdown=True`` is enabled on ``multi_cell``.
+    """
+    safe = _pdf_safe_text(text)
+    converted_lines: list[str] = []
+    for line in safe.splitlines():
+        heading_match = _MD_HEADING_RE.match(line)
+        if heading_match:
+            converted_lines.append(f"**{heading_match.group(1)}**")
+            continue
+        line = _MD_BULLET_RE.sub(r"\1- ", line)
+        line = _MD_ITALIC_RE.sub(r"__\1__", line)
+        converted_lines.append(line)
+    return "\n".join(converted_lines)
+
+
 def generate_daily_pdf(
     records: list[ExtractionResult],
     synthesis: str,
@@ -174,12 +202,14 @@ def generate_daily_pdf(
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
 
-    def _write_block(height: float, text: str) -> None:
+    def _write_block(height: float, text: str, *, markdown: bool = False) -> None:
         pdf.set_x(pdf.l_margin)
+        rendered = _markdown_to_fpdf(text) if markdown else _pdf_safe_text(text)
         pdf.multi_cell(
             pdf.epw,
             height,
-            _pdf_safe_text(text),
+            rendered,
+            markdown=markdown,
             new_x="LMARGIN",
             new_y="NEXT",
         )
@@ -187,20 +217,20 @@ def generate_daily_pdf(
     # Header
     pdf.set_font("Helvetica", style="B", size=16)
     pdf.set_text_color(20, 40, 80)
-    _write_block(8, f"MacroPulse - Resumen Economico Diario ({run_date.isoformat()})")
+    _write_block(8, f"MacroPulse - Resumen Económico Diario ({run_date.isoformat()})")
     pdf.set_font("Helvetica", size=10)
     pdf.set_text_color(90, 90, 90)
     _write_block(6, f"Argentina y Córdoba | Noticias analizadas: {len(records)}")
     pdf.ln(4)
 
-    # Executive synthesis
+    # Executive synthesis (rendered with real bold/italic Markdown formatting)
     pdf.set_font("Helvetica", style="B", size=13)
     pdf.set_text_color(20, 40, 80)
     _write_block(7, "Síntesis del día")
     pdf.ln(1)
     pdf.set_font("Helvetica", size=10)
     pdf.set_text_color(30, 30, 30)
-    _write_block(5.5, synthesis.strip())
+    _write_block(5.5, synthesis.strip(), markdown=True)
     pdf.ln(5)
 
     # Per-article summaries
@@ -229,7 +259,7 @@ def generate_daily_pdf(
 
             pdf.set_font("Helvetica", size=10)
             pdf.set_text_color(30, 30, 30)
-            _write_block(5.5, ext.summary)
+            _write_block(5.5, ext.summary, markdown=True)
 
             if ext.indicators:
                 indicator_strs = [

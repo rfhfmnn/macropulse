@@ -298,7 +298,8 @@ def test_main_orchestrates_ingest_extract_digest_and_telegram(
 
 def test_format_telegram_synthesis_strips_all_urls() -> None:
     raw_synthesis = (
-        "Panorama estable según [La Voz](https://lavoz.example.com/ipc).\n"
+        "### Panorama general\n"
+        "* **Inflación** estable en *Córdoba* según [La Voz](https://lavoz.example.com/ipc).\n"
         "Más info en https://example.com/detalle y http://otro.example.com/nota."
     )
 
@@ -310,9 +311,20 @@ def test_format_telegram_synthesis_strips_all_urls() -> None:
 
     assert "2026-12-10" in msg
     assert "Noticias analizadas: 3" in msg
-    assert "La Voz" in msg
+    assert "Panorama general" in msg
+    assert "- Inflación estable en Córdoba según La Voz." in msg
+    assert "**" not in msg
+    assert "*" not in msg
+    assert "###" not in msg
     assert "http://" not in msg
     assert "https://" not in msg
+
+
+def test_markdown_to_fpdf_converts_headings_bullets_bold_and_italics() -> None:
+    md = "### Claves de Córdoba\n* **IPC:** bajó al *2,8%* mensual."
+    converted = daily_module._markdown_to_fpdf(md)
+
+    assert converted == "**Claves de Córdoba**\n- **IPC:** bajó al __2,8%__ mensual."
 
 
 def test_generate_daily_pdf_handles_spanish_accents_and_unicode_punctuation(

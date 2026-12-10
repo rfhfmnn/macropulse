@@ -1,6 +1,8 @@
 """Offline unit tests for multi-turn conversation history and context management."""
 
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -8,12 +10,16 @@ import pytest
 
 from src import chat as chat_module
 from src.chat import (
+    DEFAULT_INPUT_FILE,
+    DEFAULT_MAX_CONTEXT_TOKENS,
     ChatSession,
     ChatTurnResult,
     ConversationTurn,
     build_chat_system_instruction,
     estimate_tokens,
     load_extraction_results,
+    main,
+    parse_args,
 )
 from src.extractor import DEFAULT_MODEL, INPUT_COST_PER_1M_TOKENS, OUTPUT_COST_PER_1M_TOKENS
 from src.schemas import (
@@ -360,3 +366,200 @@ def test_chat_session_reset_clears_history_and_trimmed_count_but_keeps_session_u
     assert session.session_usage.total_tokens == 300
     assert isinstance(ConversationTurn("a", "b"), ConversationTurn)
     assert session.model == DEFAULT_MODEL
+
+
+# ---------------------------------------------------------------------------
+# CLI: parse_args, error validation, interactive loop, slash commands
+# ---------------------------------------------------------------------------
+
+
+def test_parse_args_defaults_and_overrides() -> None:
+    defaults = parse_args([])
+    assert defaults.input_file == DEFAULT_INPUT_FILE
+    assert defaults.model is None
+    assert defaults.max_context_tokens == DEFAULT_MAX_CONTEXT_TOKENS
+
+    custom = parse_args(
+        [
+            "-i",
+            "custom/news.jsonl",
+            "-m",
+            "gemini-3.5-flash-lite",
+            "--max-context-tokens",
+            "2048",
+        ]
+    )
+    assert custom.input_file == Path("custom/news.jsonl")
+    assert custom.model == "gemini-3.5-flash-lite"
+    assert custom.max_context_tokens == 2048
+
+
+def test_python_m_src_chat_help_exits_zero() -> None:
+    completed = subprocess.run(
+        [sys.executable, "-m", "src.chat", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0
+    assert "--input-file" in completed.stdout
+    assert "--model" in completed.stdout
+    assert "--max-context-tokens" in completed.stdout
+
+
+def test_main_fails_on_missing_jsonl_without_creating_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing = tmp_path / "nope.jsonl"
+    mock_create_client = MagicMock()
+    monkeypatch.setattr(chat_module, "create_client", mock_create_client)
+
+    code = main(["--input-file", str(missing)])
+
+    assert code != 0
+    mock_create_client.assert_not_called()
+    assert "does not exist" in capsys.readouterr().err
+
+
+def test_main_fails_on_empty_jsonl_without_creating_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    empty_file = tmp_path / "empty.jsonl"
+    empty_file.write_text("\n   \n", encoding="utf-8")
+    mock_create_client = MagicMock()
+    monkeypatch.setattr(chat_module, "create_client", mock_create_client)
+
+    code = main(["--input-file", str(empty_file)])
+
+    assert code != 0
+    mock_create_client.assert_not_called()
+    assert "No extracted news records found" in capsys.readouterr().err
+
+
+def test_main_fails_on_invalid_jsonl_without_creating_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bad_file = tmp_path / "bad.jsonl"
+    bad_file.write_text("{broken json\n", encoding="utf-8")
+    mock_create_client = MagicMock()
+    monkeypatch.setattr(chat_module, "create_client", mock_create_client)
+
+    code = main(["--input-file", str(bad_file)])
+
+    assert code != 0
+    mock_create_client.assert_not_called()
+    assert "line 1" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad_tokens", ["0", "-10"])
+def test_main_fails_on_non_positive_max_context_tokens(
+    bad_tokens: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    jsonl_path = tmp_path / "resultados.jsonl"
+    jsonl_path.write_text(_sample_record().model_dump_json() + "\n", encoding="utf-8")
+    mock_create_client = MagicMock()
+    monkeypatch.setattr(chat_module, "create_client", mock_create_client)
+
+    code = main(
+        ["--input-file", str(jsonl_path), "--max-context-tokens", bad_tokens]
+    )
+
+    assert code != 0
+    mock_create_client.assert_not_called()
+    assert "--max-context-tokens" in capsys.readouterr().err
+
+
+def test_main_interactive_loop_handles_turns_slash_commands_and_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    jsonl_path = tmp_path / "resultados.jsonl"
+    jsonl_path.write_text(_sample_record().model_dump_json() + "\n", encoding="utf-8")
+
+    mock_client = MagicMock()
+    mock_client.interactions.create.side_effect = [
+        _mock_interaction("CPI rose to 3.4%.", input_tokens=250, output_tokens=30),
+        _mock_interaction("Fresh turn after reset.", input_tokens=200, output_tokens=25),
+    ]
+    monkeypatch.setattr(chat_module, "get_default_model", lambda: "gemini-3.5-flash-lite")
+
+    scripted_inputs = iter(
+        [
+            "   ",  # blank input should be ignored
+            "/history",  # empty history
+            "What happened to CPI?",
+            "/history",  # 1 active turn
+            "/reset",  # clears history
+            "/history",  # empty again
+            "Tell me again briefly.",
+            "/exit",
+        ]
+    )
+
+    code = main(
+        ["--input-file", str(jsonl_path)],
+        input_fn=lambda _prompt: next(scripted_inputs),
+        client=mock_client,
+    )
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "Conversation history is empty" in out
+    assert "Assistant> CPI rose to 3.4%." in out
+    assert "in=250, out=30, total=280" in out
+    assert "Active Conversation History (1 turns" in out
+    assert "Conversation history cleared." in out
+    assert "Assistant> Fresh turn after reset." in out
+    assert "=== MacroPulse Chat Summary ===" in out
+    assert "Turns completed : 2" in out
+    assert "Total tokens    : 505" in out
+    assert mock_client.interactions.create.call_count == 2
+
+
+def test_main_interactive_loop_handles_eof_and_per_turn_api_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    jsonl_path = tmp_path / "resultados.jsonl"
+    jsonl_path.write_text(_sample_record().model_dump_json() + "\n", encoding="utf-8")
+
+    mock_client = MagicMock()
+    mock_client.interactions.create.side_effect = [
+        RuntimeError("Simulated fatal error"),
+        _mock_interaction("Second turn succeeded.", input_tokens=180, output_tokens=20),
+    ]
+    monkeypatch.setattr(chat_module, "get_default_model", lambda: "gemini-3.5-flash-lite")
+
+    inputs = ["Trigger failure", "Follow up after error"]
+    input_iter = iter(inputs)
+
+    def scripted_input(_prompt: str) -> str:
+        try:
+            return next(input_iter)
+        except StopIteration as exc:
+            raise EOFError from exc
+
+    code = main(
+        ["--input-file", str(jsonl_path)],
+        input_fn=scripted_input,
+        client=mock_client,
+    )
+
+    assert code == 0
+    captured = capsys.readouterr()
+    assert "Simulated fatal error" in captured.err
+    assert "Assistant> Second turn succeeded." in captured.out
+    assert "Turns completed : 1" in captured.out
+

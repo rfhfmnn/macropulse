@@ -1,8 +1,12 @@
-"""Multi-turn conversation history and sliding-window context manager over extracted news."""
+"""Multi-turn conversation history, sliding-window context manager, and interactive CLI."""
 
+import argparse
+from collections.abc import Callable
 from dataclasses import dataclass
+import logging
 import math
 from pathlib import Path
+import sys
 from typing import Any
 
 from google import genai
@@ -14,9 +18,11 @@ from src.extractor import (
     aggregate_usage_metrics,
     calculate_usage_metrics,
     create_client,
+    get_default_model,
 )
 from src.schemas import ExtractionResult, UsageMetrics
 
+DEFAULT_INPUT_FILE: Path = Path("output/resultados.jsonl")
 DEFAULT_MAX_CONTEXT_TOKENS: int = 8_000
 _CHARS_PER_TOKEN_ESTIMATE: int = 4
 
@@ -297,3 +303,193 @@ class ChatSession:
             estimated_context_tokens=estimated_context_tokens,
             session_usage=self.session_usage,
         )
+
+
+def format_turn_stats(result: ChatTurnResult) -> str:
+    """Format concise per-turn token, context window, and cost metrics."""
+    trim_note = (
+        f" | trimmed: +{result.trimmed_this_turn} (total {result.total_trimmed_turns})"
+        if result.trimmed_this_turn > 0 or result.total_trimmed_turns > 0
+        else ""
+    )
+    return (
+        f"[tokens: in={result.usage.input_tokens}, out={result.usage.output_tokens}, "
+        f"total={result.usage.total_tokens} | "
+        f"history: {result.active_turns} turns{trim_note} | "
+        f"turn cost: ${result.usage.estimated_cost_usd:.6f} | "
+        f"session cost: ${result.session_usage.estimated_cost_usd:.6f} USD]"
+    )
+
+
+def format_history(session: ChatSession) -> str:
+    """Format currently retained conversation turns and trimmed-turn statistics."""
+    if not session.history:
+        return (
+            "Conversation history is empty "
+            f"(trimmed turns: {session.total_trimmed_turns})."
+        )
+
+    lines = [
+        f"=== Active Conversation History ({len(session.history)} turns, "
+        f"trimmed: {session.total_trimmed_turns}) ==="
+    ]
+    for index, turn in enumerate(session.history, start=1):
+        lines.append(f"[{index}] You: {turn.user_message}")
+        lines.append(f"    Assistant: {turn.assistant_message}")
+    return "\n".join(lines)
+
+
+def format_session_summary(session: ChatSession) -> str:
+    """Format a concise end-of-session token and cost summary."""
+    usage = session.session_usage
+    return "\n".join(
+        [
+            "=== MacroPulse Chat Summary ===",
+            f"Turns completed : {session.total_turns_completed}",
+            f"Active turns    : {len(session.history)}",
+            f"Trimmed turns   : {session.total_trimmed_turns}",
+            f"Input tokens    : {usage.input_tokens}",
+            f"Output tokens   : {usage.output_tokens}",
+            f"Total tokens    : {usage.total_tokens}",
+            f"Estimated cost  : ${usage.estimated_cost_usd:.6f} USD",
+        ]
+    )
+
+
+def run_chat_loop(
+    session: ChatSession,
+    *,
+    input_fn: Callable[[str], str] = input,
+) -> None:
+    """Run an interactive multi-turn terminal chat loop over ``session``."""
+    print(
+        f"MacroPulse Chat loaded {len(session.records)} article(s) "
+        f"[model={session.model}, max_context_tokens={session.max_context_tokens}].",
+        flush=True,
+    )
+    print("Commands: /history, /reset, /exit (or Ctrl+C / EOF to quit).", flush=True)
+
+    while True:
+        try:
+            raw_input = input_fn("\nYou> ")
+        except (EOFError, KeyboardInterrupt):
+            print("", flush=True)
+            break
+
+        message = raw_input.strip()
+        if not message:
+            continue
+
+        command = message.lower()
+        if command in ("/exit", "/quit"):
+            break
+        if command == "/history":
+            print(format_history(session), flush=True)
+            continue
+        if command == "/reset":
+            session.reset()
+            print("Conversation history cleared.", flush=True)
+            continue
+
+        try:
+            result = session.send_message(message)
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr, flush=True)
+            continue
+
+        print(f"\nAssistant> {result.assistant_message}", flush=True)
+        print(format_turn_stats(result), flush=True)
+
+    print(format_session_summary(session), flush=True)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI flags for the interactive MacroPulse chat entrypoint."""
+    parser = argparse.ArgumentParser(
+        prog="macropulse-chat",
+        description="Interactive multi-turn Q&A CLI over extracted economic news JSONL.",
+    )
+    parser.add_argument(
+        "-i",
+        "--input-file",
+        type=Path,
+        default=DEFAULT_INPUT_FILE,
+        help=f"Path to extracted JSONL file (default: {DEFAULT_INPUT_FILE}).",
+    )
+    parser.add_argument(
+        "-m",
+        "--model",
+        type=str,
+        default=None,
+        help=(
+            "Gemini model identifier "
+            f"(default: GEMINI_MODEL env var or {DEFAULT_MODEL})."
+        ),
+    )
+    parser.add_argument(
+        "--max-context-tokens",
+        type=int,
+        default=DEFAULT_MAX_CONTEXT_TOKENS,
+        help=(
+            "Maximum estimated context tokens before trimming oldest turns "
+            f"(default: {DEFAULT_MAX_CONTEXT_TOKENS})."
+        ),
+    )
+    return parser.parse_args(argv)
+
+
+def _configure_logging() -> None:
+    """Configure stderr logging so retry and HTTP status messages are visible."""
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(levelname)s [%(name)s] %(message)s",
+        stream=sys.stderr,
+    )
+    logging.getLogger("src.extractor").setLevel(logging.INFO)
+    logging.getLogger("httpx2").setLevel(logging.INFO)
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    input_fn: Callable[[str], str] = input,
+    client: genai.Client | None = None,
+) -> int:
+    """Run the interactive MacroPulse chat CLI and return a process exit code."""
+    _configure_logging()
+    args = parse_args(argv)
+
+    if args.max_context_tokens <= 0:
+        print(
+            "Error: --max-context-tokens must be a positive integer.",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        records = load_extraction_results(args.input_file)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if not records:
+        print(
+            f"Error: No extracted news records found in {args.input_file}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    resolved_model = args.model if args.model is not None else get_default_model()
+    active_client = client if client is not None else create_client()
+    session = ChatSession(
+        records,
+        client=active_client,
+        model=resolved_model,
+        max_context_tokens=args.max_context_tokens,
+    )
+    run_chat_loop(session, input_fn=input_fn)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

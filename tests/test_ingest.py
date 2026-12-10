@@ -26,6 +26,7 @@ from src.ingest import (
     fetch_rss_feeds,
     filter_recent_items,
     format_article_txt,
+    get_daily_data_dir,
     get_default_rss_urls,
     headline_similarity,
     is_allowed_by_robots,
@@ -621,11 +622,13 @@ def test_save_ingested_articles_writes_files_and_skips_existing(
 
 def test_parse_args_defaults_and_overrides() -> None:
     defaults = parse_args([])
-    assert defaults.output_dir == DEFAULT_INGEST_OUTPUT_DIR
+    assert defaults.output_dir is None
+    assert defaults.date is None
     assert defaults.max_articles == DEFAULT_MAX_ARTICLES
     assert defaults.hours == DEFAULT_INGEST_HOURS
     assert defaults.query == DEFAULT_RSS_QUERY
     assert defaults.extra_feed == []
+    assert get_daily_data_dir(date(2026, 12, 10)) == DEFAULT_INGEST_OUTPUT_DIR / "2026-12-10"
 
     custom = parse_args(
         [

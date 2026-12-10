@@ -20,6 +20,7 @@ from src.chat import (
     load_extraction_results,
     main,
     parse_args,
+    resolve_default_input_file,
 )
 from src.extractor import DEFAULT_MODEL, INPUT_COST_PER_1M_TOKENS, OUTPUT_COST_PER_1M_TOKENS
 from src.schemas import (
@@ -387,11 +388,22 @@ def test_chat_session_reset_clears_history_and_trimmed_count_but_keeps_session_u
 # ---------------------------------------------------------------------------
 
 
-def test_parse_args_defaults_and_overrides() -> None:
+def test_parse_args_defaults_and_overrides(tmp_path: Path) -> None:
     defaults = parse_args([])
-    assert defaults.input_file == DEFAULT_INPUT_FILE
+    assert defaults.input_file is None
+    assert defaults.date is None
     assert defaults.model is None
     assert defaults.max_context_tokens == DEFAULT_MAX_CONTEXT_TOKENS
+
+    # resolve_default_input_file prefers latest dated output folder when present.
+    old_day = tmp_path / "2026-12-09"
+    new_day = tmp_path / "2026-12-10"
+    old_day.mkdir()
+    new_day.mkdir()
+    (old_day / "resultados.jsonl").write_text("", encoding="utf-8")
+    (new_day / "resultados.jsonl").write_text("", encoding="utf-8")
+    assert resolve_default_input_file(output_root=tmp_path) == new_day / "resultados.jsonl"
+    assert DEFAULT_INPUT_FILE == Path("output/resultados.jsonl")
 
     custom = parse_args(
         [

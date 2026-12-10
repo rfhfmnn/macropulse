@@ -3,6 +3,7 @@
 import argparse
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date, datetime
 import logging
 from pathlib import Path
 import sys
@@ -194,8 +195,19 @@ def format_summary(summary: BatchSummary) -> str:
     )
 
 
+def get_daily_paths(
+    run_date: date | None = None,
+    *,
+    data_root: Path = DEFAULT_INPUT_DIR,
+    output_root: Path = Path("output"),
+) -> tuple[Path, Path]:
+    """Return ``(data/YYYY-MM-DD, output/YYYY-MM-DD/resultados.jsonl)``."""
+    target_date = (run_date if run_date is not None else datetime.now().date()).isoformat()
+    return data_root / target_date, output_root / target_date / "resultados.jsonl"
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI flags for input directory, output JSONL path, and model."""
+    """Parse CLI flags for input directory, output JSONL path, date, and model."""
     parser = argparse.ArgumentParser(
         prog="macropulse",
         description="Extract structured economic news records from .txt files into JSONL.",
@@ -204,15 +216,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "-i",
         "--input-dir",
         type=Path,
-        default=DEFAULT_INPUT_DIR,
-        help=f"Directory containing input .txt files (default: {DEFAULT_INPUT_DIR}).",
+        default=None,
+        help=(
+            "Directory containing input .txt files "
+            f"(default: {DEFAULT_INPUT_DIR}/YYYY-MM-DD)."
+        ),
     )
     parser.add_argument(
         "-o",
         "--output-file",
         type=Path,
-        default=DEFAULT_OUTPUT_FILE,
-        help=f"Path to output JSONL file (default: {DEFAULT_OUTPUT_FILE}).",
+        default=None,
+        help="Path to output JSONL file (default: output/YYYY-MM-DD/resultados.jsonl).",
+    )
+    parser.add_argument(
+        "--date",
+        type=str,
+        default=None,
+        help="Target ISO date YYYY-MM-DD for daily input/output paths (default: today).",
     )
     parser.add_argument(
         "-m",
@@ -242,12 +263,24 @@ def main(argv: list[str] | None = None) -> int:
     """Run the MacroPulse batch extraction CLI and return a process exit code."""
     _configure_logging()
     args = parse_args(argv)
+
+    try:
+        run_date = date.fromisoformat(args.date.strip()) if args.date is not None else None
+    except ValueError as exc:
+        print(f"Error: Invalid --date value: {exc}", file=sys.stderr)
+        return 1
+
+    daily_input_dir, daily_output_file = get_daily_paths(run_date=run_date)
+    resolved_input_dir = args.input_dir if args.input_dir is not None else daily_input_dir
+    resolved_output_file = (
+        args.output_file if args.output_file is not None else daily_output_file
+    )
     resolved_model = args.model if args.model is not None else get_default_model()
 
     try:
         summary = process_directory(
-            input_dir=args.input_dir,
-            output_file=args.output_file,
+            input_dir=resolved_input_dir,
+            output_file=resolved_output_file,
             model=resolved_model,
         )
     except FileNotFoundError as exc:
@@ -255,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if summary.discovered == 0:
-        print(f"No .txt files found in {args.input_dir}.")
+        print(f"No .txt files found in {resolved_input_dir}.")
 
     print(format_summary(summary))
     return 0

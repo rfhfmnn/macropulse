@@ -3,6 +3,7 @@
 import argparse
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date, datetime
 import logging
 import math
 from pathlib import Path
@@ -414,6 +415,33 @@ def run_chat_loop(
     print(format_session_summary(session), flush=True)
 
 
+def resolve_default_input_file(
+    run_date: date | None = None,
+    *,
+    output_root: Path = Path("output"),
+) -> Path:
+    """Resolve the default JSONL file: today's daily file, latest daily file, or legacy path."""
+    target_date = (run_date if run_date is not None else datetime.now().date()).isoformat()
+    daily_candidate = output_root / target_date / "resultados.jsonl"
+    if daily_candidate.exists():
+        return daily_candidate
+
+    if output_root.exists() and output_root.is_dir():
+        dated_candidates = sorted(
+            (
+                entry / "resultados.jsonl"
+                for entry in output_root.iterdir()
+                if entry.is_dir() and (entry / "resultados.jsonl").is_file()
+            ),
+            key=lambda path: path.parent.name,
+            reverse=True,
+        )
+        if dated_candidates:
+            return dated_candidates[0]
+
+    return output_root / "resultados.jsonl"
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI flags for the interactive MacroPulse chat entrypoint."""
     parser = argparse.ArgumentParser(
@@ -424,8 +452,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "-i",
         "--input-file",
         type=Path,
-        default=DEFAULT_INPUT_FILE,
-        help=f"Path to extracted JSONL file (default: {DEFAULT_INPUT_FILE}).",
+        default=None,
+        help=(
+            "Path to extracted JSONL file "
+            "(default: today's or latest output/YYYY-MM-DD/resultados.jsonl)."
+        ),
+    )
+    parser.add_argument(
+        "--date",
+        type=str,
+        default=None,
+        help="Target ISO date YYYY-MM-DD to load output/YYYY-MM-DD/resultados.jsonl.",
     )
     parser.add_argument(
         "-m",
@@ -477,15 +514,27 @@ def main(
         )
         return 1
 
+    if args.input_file is not None:
+        resolved_input_file = args.input_file
+    elif args.date is not None:
+        try:
+            parsed_date = date.fromisoformat(args.date.strip())
+        except ValueError as exc:
+            print(f"Error: Invalid --date value: {exc}", file=sys.stderr)
+            return 1
+        resolved_input_file = Path("output") / parsed_date.isoformat() / "resultados.jsonl"
+    else:
+        resolved_input_file = resolve_default_input_file()
+
     try:
-        records = load_extraction_results(args.input_file)
+        records = load_extraction_results(resolved_input_file)
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
     if not records:
         print(
-            f"Error: No extracted news records found in {args.input_file}.",
+            f"Error: No extracted news records found in {resolved_input_file}.",
             file=sys.stderr,
         )
         return 1

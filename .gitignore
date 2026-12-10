@@ -12,3 +12,6 @@ __pycache__/
 # Generated output files
 output/*
 !output/.gitkeep
+
+# Daily ingested news folders (YYYY-MM-DD)
+data/20*/

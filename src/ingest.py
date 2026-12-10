@@ -813,18 +813,36 @@ def format_ingest_summary(summary: IngestSummary) -> str:
     )
 
 
+def get_daily_data_dir(
+    run_date: date | None = None,
+    base_dir: Path = DEFAULT_INGEST_OUTPUT_DIR,
+) -> Path:
+    """Return the date-partitioned ingestion directory ``<base_dir>/YYYY-MM-DD``."""
+    target_date = run_date if run_date is not None else datetime.now().date()
+    return base_dir / target_date.isoformat()
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI flags for the daily RSS news ingestion entrypoint."""
     parser = argparse.ArgumentParser(
         prog="macropulse-ingest",
-        description="Fetch and deduplicate daily Córdoba economic news from RSS into data/*.txt.",
+        description="Fetch and deduplicate daily Córdoba economic news from RSS into data/YYYY-MM-DD/*.txt.",
     )
     parser.add_argument(
         "-o",
         "--output-dir",
         type=Path,
-        default=DEFAULT_INGEST_OUTPUT_DIR,
-        help=f"Directory to write ingested .txt files (default: {DEFAULT_INGEST_OUTPUT_DIR}).",
+        default=None,
+        help=(
+            "Directory to write ingested .txt files "
+            f"(default: {DEFAULT_INGEST_OUTPUT_DIR}/YYYY-MM-DD)."
+        ),
+    )
+    parser.add_argument(
+        "--date",
+        type=str,
+        default=None,
+        help="Target ISO date YYYY-MM-DD for the daily data folder (default: today).",
     )
     parser.add_argument(
         "--max-articles",
@@ -878,8 +896,20 @@ def main(
     args = parse_args(argv)
 
     try:
+        run_date: date | None = None
+        if args.date is not None:
+            run_date = date.fromisoformat(args.date.strip())
+        elif now is not None:
+            run_date = now.date()
+
+        resolved_output_dir = (
+            args.output_dir
+            if args.output_dir is not None
+            else get_daily_data_dir(run_date=run_date)
+        )
+
         summary = run_ingest(
-            output_dir=args.output_dir,
+            output_dir=resolved_output_dir,
             query=args.query,
             extra_feeds=args.extra_feed,
             hours=args.hours,

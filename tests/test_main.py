@@ -1,3 +1,4 @@
+from datetime import date
 import json
 from pathlib import Path
 import subprocess
@@ -10,6 +11,7 @@ from src import main as main_module
 from src.main import (
     BatchSummary,
     discover_txt_files,
+    get_daily_paths,
     main,
     parse_article_metadata,
     process_directory,
@@ -408,3 +410,9 @@ def test_process_directory_propagates_source_url_and_is_partial_to_jsonl(
     assert records[0].is_partial is True
     assert records[1].source_url is None
     assert records[1].is_partial is False
+
+
+def test_get_daily_paths_partitions_data_and_output_by_iso_date() -> None:
+    in_dir, out_file = get_daily_paths(date(2026, 12, 10))
+    assert in_dir == Path("data/2026-12-10")
+    assert out_file == Path("output/2026-12-10/resultados.jsonl")

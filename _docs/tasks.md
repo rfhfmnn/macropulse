@@ -43,3 +43,27 @@ Description: Create `src/chat.py` with helpers to load validated `ExtractionResu
 ## 11. Build interactive chat CLI over extracted news
 Goal: Add an interactive CLI entrypoint (`uv run python -m src.chat`) for multi-turn Q&A over `output/resultados.jsonl`.
 Description: Extend `src/chat.py` with argument parsing (`--input-file`, `--model`, `--max-context-tokens`), an interactive prompt loop that displays per-turn token usage, active/trimmed turn counts, and cumulative session cost, plus built-in `/history`, `/reset`, and `/exit` commands. Handle missing or empty JSONL files and per-turn API errors gracefully without crashing the session, and add offline CLI unit tests in `tests/test_chat.py`.
+
+## 12. Configure RSS news sources and daily feed parser
+Goal: Implement RSS feed discovery and parsing for daily Córdoba economic news in `src/ingest.py`.
+Description: Add `feedparser` (and `httpx` if needed) to the project and create `src/ingest.py` with configurable RSS sources (defaulting to Google News RSS for Córdoba economic news plus optional local feeds). Parse feed entries into a Pydantic `NewsItem` model (title, source, published timestamp, RSS summary, and URL) and filter entries to a configurable recent time window (defaulting to the last 24 hours). Add offline unit tests in `tests/test_ingest.py` using sample RSS XML fixtures.
+
+## 13. Deduplicate articles and detect similar news stories
+Goal: Remove duplicate URLs and cluster similar headlines in `src/ingest.py` so only the most relevant distinct daily stories are kept.
+Description: Extend `src/ingest.py` to normalize URLs (stripping tracking query parameters such as `utm_*`) and remove exact URL duplicates. Implement lightweight headline similarity detection (using normalized token overlap or `difflib`) to group near-duplicate coverage of the same economic event, keeping one representative item while preserving related alternative links. Add offline unit tests in `tests/test_ingest.py` covering exact duplicates, similar headlines, and unrelated stories.
+
+## 14. Fetch full article text respectfully and handle partial or paywalled content
+Goal: Download public article bodies with polite scraping rules and graceful fallback for paywalled or restricted pages in `src/ingest.py`.
+Description: Add `trafilatura` to extract clean article text from downloaded HTML while respecting `robots.txt`, sending a clear `User-Agent`, applying a short polite delay between requests (1–2 seconds), and enforcing a configurable daily cap (`--max-articles`, default 10). When a site returns HTTP 401/403 or yields overly short text (indicating a paywall or restricted article), fall back cleanly to the public RSS summary while preserving the original `source_url` and marking the article as partial (`summary_only`). Add offline unit tests in `tests/test_ingest.py` with mocked HTTP responses.
+
+## 15. Write ingested `.txt` files and build the ingestion CLI
+Goal: Save ingested daily articles into `data/` as `.txt` files with structured headers and expose a CLI entrypoint (`uv run python -m src.ingest`).
+Description: Extend `src/ingest.py` to write each ingested article to `data/YYYY-MM-DD_<slug>.txt` with a structured metadata header (`Source`, `Date`, `URL`, `Access: full | summary_only`, and optional related links) followed by the article text, skipping articles already saved to avoid duplicates. Add CLI flags (`--output-dir`, `--max-articles`, `--hours`, `--query`) and print a concise summary of discovered, deduplicated, full-text, and summary-only articles. Add offline CLI unit tests in `tests/test_ingest.py`.
+
+## 16. Propagate source URL and access status to JSONL output and chat
+Goal: Carry `source_url` and partial-content status from ingested `.txt` headers into `output/resultados.jsonl` and `src/chat.py` responses.
+Description: Extend `ExtractionResult` in `src/schemas.py` with optional `source_url: str | None = None` and `is_partial: bool = False` fields while keeping backward compatibility with plain `.txt` files that have no header. Update `src/main.py` to parse optional metadata headers when reading `.txt` files, and update `src/chat.py` to include `source_url` (and partial-access status) in the chat system context so the assistant can surface direct links for the user to open. Add unit tests in `tests/test_schemas.py`, `tests/test_main.py`, and `tests/test_chat.py`.
+
+## 17. Automate daily morning news ingestion and extraction pipeline
+Goal: Provide a single daily pipeline command and scheduling setup to run Córdoba economic news ingestion and extraction automatically each morning.
+Description: Add a unified runner command (or script) that executes `src.ingest` followed by `src.main` with date-aware output handling, plus documentation and configuration templates for scheduling automatic morning runs (Windows Task Scheduler and cron) with clear logging and failure exit codes. Add unit tests verifying end-to-end orchestration with mocked ingestion and extraction steps.

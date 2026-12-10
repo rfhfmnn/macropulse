@@ -5,6 +5,7 @@ description = "CLI tool that extracts structured economic news records from plai
 requires-python = ">=3.11"
 dependencies = [
     "feedparser>=6.0.14",
+    "fpdf2>=2.9.0",
     "google-genai>=3.9.0",
     "httpx>=0.29.0",
     "pydantic>=2.14.4",

@@ -5,9 +5,11 @@ from datetime import date, datetime
 import logging
 import os
 from pathlib import Path
+import re
 import sys
 
 from dotenv import load_dotenv
+from fpdf import FPDF
 from google import genai
 import httpx
 
@@ -31,6 +33,21 @@ TELEGRAM_BOT_TOKEN_ENV_VAR: str = "TELEGRAM_BOT_TOKEN"
 TELEGRAM_CHAT_ID_ENV_VAR: str = "TELEGRAM_CHAT_ID"
 TELEGRAM_MAX_MESSAGE_LENGTH: int = 4096
 DEFAULT_TELEGRAM_TIMEOUT_SECONDS: float = 15.0
+DEFAULT_TELEGRAM_UPLOAD_TIMEOUT_SECONDS: float = 30.0
+
+_URL_RE = re.compile(r"https?://\S+")
+_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\(https?://[^)]+\)")
+_PDF_CHAR_REPLACEMENTS: dict[str, str] = {
+    "\u2014": "-",  # em dash
+    "\u2013": "-",  # en dash
+    "\u2018": "'",  # left single quote
+    "\u2019": "'",  # right single quote
+    "\u201c": '"',  # left double quote
+    "\u201d": '"',  # right double quote
+    "\u2022": "-",  # bullet
+    "\u2026": "...",  # ellipsis
+    "\u00a0": " ",  # non-breaking space
+}
 
 SYNTHESIS_PROMPT: str = (
     "Generá una síntesis macroeconómica breve y ejecutiva en español basada "
@@ -111,6 +128,130 @@ def format_daily_digest(
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
+
+
+def format_telegram_synthesis(
+    synthesis: str,
+    *,
+    run_date: date,
+    article_count: int,
+) -> str:
+    """Format a concise, link-free executive synthesis message for Telegram."""
+    # Replace markdown links [label](url) with just label, then remove any bare URLs.
+    no_md_links = _MARKDOWN_LINK_RE.sub(r"\1", synthesis)
+    cleaned_lines = [
+        re.sub(r"[ \t]{2,}", " ", _URL_RE.sub("", line)).rstrip()
+        for line in no_md_links.strip().splitlines()
+    ]
+    cleaned_synthesis = "\n".join(cleaned_lines).strip()
+    return (
+        f"MacroPulse — Síntesis Económica ({run_date.isoformat()})\n"
+        f"Noticias analizadas: {article_count}\n\n"
+        f"{cleaned_synthesis}\n\n"
+        "Detalle completo con links en el PDF adjunto."
+    )
+
+
+def _pdf_safe_text(text: str) -> str:
+    """Normalize text to Latin-1 for standard PDF fonts while preserving Spanish accents."""
+    normalized = text
+    for src_char, replacement in _PDF_CHAR_REPLACEMENTS.items():
+        normalized = normalized.replace(src_char, replacement)
+    return normalized.encode("latin-1", errors="ignore").decode("latin-1")
+
+
+def generate_daily_pdf(
+    records: list[ExtractionResult],
+    synthesis: str,
+    *,
+    run_date: date,
+    output_path: Path,
+) -> Path:
+    """Render the daily macroeconomic briefing and per-article summaries to a PDF file."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+
+    def _write_block(height: float, text: str) -> None:
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(
+            pdf.epw,
+            height,
+            _pdf_safe_text(text),
+            new_x="LMARGIN",
+            new_y="NEXT",
+        )
+
+    # Header
+    pdf.set_font("Helvetica", style="B", size=16)
+    pdf.set_text_color(20, 40, 80)
+    _write_block(8, f"MacroPulse - Resumen Economico Diario ({run_date.isoformat()})")
+    pdf.set_font("Helvetica", size=10)
+    pdf.set_text_color(90, 90, 90)
+    _write_block(6, f"Argentina y Córdoba | Noticias analizadas: {len(records)}")
+    pdf.ln(4)
+
+    # Executive synthesis
+    pdf.set_font("Helvetica", style="B", size=13)
+    pdf.set_text_color(20, 40, 80)
+    _write_block(7, "Síntesis del día")
+    pdf.ln(1)
+    pdf.set_font("Helvetica", size=10)
+    pdf.set_text_color(30, 30, 30)
+    _write_block(5.5, synthesis.strip())
+    pdf.ln(5)
+
+    # Per-article summaries
+    pdf.set_font("Helvetica", style="B", size=13)
+    pdf.set_text_color(20, 40, 80)
+    _write_block(7, "Resumen por noticia")
+    pdf.ln(2)
+
+    if not records:
+        pdf.set_font("Helvetica", style="I", size=10)
+        pdf.set_text_color(90, 90, 90)
+        _write_block(5.5, "No se procesaron noticias para esta fecha.")
+    else:
+        for index, record in enumerate(records, start=1):
+            ext = record.extraction
+            pub_date = ext.publication_date or "sin fecha"
+            partial_tag = " [SOLO RESUMEN / PAYWALL]" if record.is_partial else ""
+
+            pdf.set_font("Helvetica", style="B", size=11)
+            pdf.set_text_color(15, 15, 15)
+            _write_block(6, f"{index}. {ext.headline}{partial_tag}")
+
+            pdf.set_font("Helvetica", style="I", size=9)
+            pdf.set_text_color(95, 95, 95)
+            _write_block(5, f"Fecha: {pub_date} | Sentimiento: {ext.sentiment}")
+
+            pdf.set_font("Helvetica", size=10)
+            pdf.set_text_color(30, 30, 30)
+            _write_block(5.5, ext.summary)
+
+            if ext.indicators:
+                indicator_strs = [
+                    f"{ind.name}: {ind.value}"
+                    + (f" ({ind.period})" if ind.period else "")
+                    for ind in ext.indicators[:4]
+                ]
+                pdf.set_font("Helvetica", size=9)
+                pdf.set_text_color(55, 55, 55)
+                _write_block(5, f"Indicadores: {'; '.join(indicator_strs)}")
+
+            if record.source_url:
+                pdf.set_x(pdf.l_margin)
+                pdf.set_font("Helvetica", style="U", size=9)
+                pdf.set_text_color(20, 90, 180)
+                pdf.write(5.5, _pdf_safe_text("Abrir noticia original"), link=record.source_url)
+                pdf.ln(6)
+
+            pdf.ln(3)
+
+    pdf.output(str(output_path))
+    return output_path
 
 
 def split_telegram_message(
@@ -212,6 +353,45 @@ def send_telegram_message(
             active_client.close()
 
     return len(chunks)
+
+
+def send_telegram_document(
+    file_path: Path,
+    *,
+    caption: str = "",
+    bot_token: str | None = None,
+    chat_id: str | None = None,
+    client: httpx.Client | None = None,
+    timeout: float = DEFAULT_TELEGRAM_UPLOAD_TIMEOUT_SECONDS,
+) -> None:
+    """Upload a PDF document to Telegram via the ``sendDocument`` API."""
+    if not file_path.exists() or not file_path.is_file():
+        raise FileNotFoundError(f"Telegram document does not exist: {file_path}")
+
+    resolved_token, resolved_chat_id = _resolve_telegram_credentials(
+        bot_token=bot_token,
+        chat_id=chat_id,
+    )
+    endpoint = f"https://api.telegram.org/bot{resolved_token}/sendDocument"
+    owns_client = client is None
+    active_client = client if client is not None else httpx.Client(timeout=timeout)
+
+    try:
+        payload_bytes = file_path.read_bytes()
+        form_data: dict[str, str] = {"chat_id": resolved_chat_id}
+        if caption.strip():
+            form_data["caption"] = caption.strip()[:1024]
+
+        response = active_client.post(
+            endpoint,
+            data=form_data,
+            files={"document": (file_path.name, payload_bytes, "application/pdf")},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+    finally:
+        if owns_client:
+            active_client.close()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -343,7 +523,7 @@ def main(
             flush=True,
         )
 
-    # Step 3: Generate executive synthesis and save output/YYYY-MM-DD/resumen.md
+    # Step 3: Generate executive synthesis and save output/YYYY-MM-DD/resumen.md + PDF
     synthesis = generate_executive_synthesis(
         records,
         client=gemini_client,
@@ -354,11 +534,28 @@ def main(
     digest_file.write_text(digest_text, encoding="utf-8")
     print(f"Daily digest saved to {digest_file}", flush=True)
 
-    # Step 4: Deliver via Telegram (unless --no-telegram or unconfigured)
+    pdf_file = daily_output_file.parent / f"MacroPulse_{run_date.isoformat()}.pdf"
+    generate_daily_pdf(records, synthesis, run_date=run_date, output_path=pdf_file)
+    print(f"Daily PDF saved to {pdf_file}", flush=True)
+
+    # Step 4: Deliver hybrid synthesis (link-free text) + PDF attachment via Telegram
     if not args.no_telegram:
+        telegram_synthesis = format_telegram_synthesis(
+            synthesis,
+            run_date=run_date,
+            article_count=len(records),
+        )
+        pdf_caption = (
+            f"MacroPulse — Reporte PDF ({run_date.isoformat()}) | "
+            f"{len(records)} noticia(s)"
+        )
         try:
-            chunks_sent = send_telegram_message(digest_text, client=http_client)
-            print(f"Telegram digest sent ({chunks_sent} message(s)).", flush=True)
+            chunks_sent = send_telegram_message(telegram_synthesis, client=http_client)
+            send_telegram_document(pdf_file, caption=pdf_caption, client=http_client)
+            print(
+                f"Telegram hybrid digest sent ({chunks_sent} text message(s) + PDF).",
+                flush=True,
+            )
         except ValueError as exc:
             print(
                 f"Warning: Skipping Telegram delivery ({exc}). Digest saved locally.",

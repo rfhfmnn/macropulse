@@ -15,9 +15,12 @@ from src import daily as daily_module
 from src.daily import (
     TELEGRAM_MAX_MESSAGE_LENGTH,
     format_daily_digest,
+    format_telegram_synthesis,
+    generate_daily_pdf,
     generate_executive_synthesis,
     main,
     parse_args,
+    send_telegram_document,
     send_telegram_message,
     split_telegram_message,
 )
@@ -271,12 +274,113 @@ def test_main_orchestrates_ingest_extract_digest_and_telegram(
 
     assert code == 0
     digest_path = output_root / target_date / "resumen.md"
+    pdf_path = output_root / target_date / f"MacroPulse_{target_date}.pdf"
     assert digest_path.exists()
+    assert pdf_path.exists()
+    assert pdf_path.read_bytes().startswith(b"%PDF-")
+
     digest_content = digest_path.read_text(encoding="utf-8")
     assert "Síntesis ejecutiva: baja de inflación en Córdoba y Argentina." in digest_content
     assert "https://lavoz.example.com/ipc" in digest_content
-    assert mock_http.post.call_count == 1
-    assert "Telegram digest sent" in capsys.readouterr().out
+
+    # Hybrid Telegram delivery: 1) link-free synthesis via sendMessage, 2) PDF via sendDocument
+    assert mock_http.post.call_count == 2
+    first_url = mock_http.post.call_args_list[0].args[0]
+    first_text = mock_http.post.call_args_list[0].kwargs["json"]["text"]
+    second_url = mock_http.post.call_args_list[1].args[0]
+    assert first_url.endswith("/sendMessage")
+    assert "Síntesis ejecutiva: baja de inflación en Córdoba y Argentina." in first_text
+    assert "https://" not in first_text
+    assert second_url.endswith("/sendDocument")
+    assert "document" in mock_http.post.call_args_list[1].kwargs["files"]
+    assert "Telegram hybrid digest sent" in capsys.readouterr().out
+
+
+def test_format_telegram_synthesis_strips_all_urls() -> None:
+    raw_synthesis = (
+        "Panorama estable según [La Voz](https://lavoz.example.com/ipc).\n"
+        "Más info en https://example.com/detalle y http://otro.example.com/nota."
+    )
+
+    msg = format_telegram_synthesis(
+        raw_synthesis,
+        run_date=date(2026, 12, 10),
+        article_count=3,
+    )
+
+    assert "2026-12-10" in msg
+    assert "Noticias analizadas: 3" in msg
+    assert "La Voz" in msg
+    assert "http://" not in msg
+    assert "https://" not in msg
+
+
+def test_generate_daily_pdf_handles_spanish_accents_and_unicode_punctuation(
+    tmp_path: Path,
+) -> None:
+    records = [
+        _sample_record(
+            headline="“Inflación” en Córdoba — bajó al 2,8% en ñandú/niñez",
+            is_partial=True,
+        ),
+        _sample_record(
+            source_file="2026-12-10_bcra.txt",
+            headline="BCRA mantuvo tasas • reservas estables",
+            source_url="https://example.com/bcra",
+            is_partial=False,
+        ),
+    ]
+    pdf_path = tmp_path / "out" / "MacroPulse_2026-12-10.pdf"
+
+    returned = generate_daily_pdf(
+        records,
+        "Síntesis — “estable” • Córdoba y Argentina 📊.",
+        run_date=date(2026, 12, 10),
+        output_path=pdf_path,
+    )
+
+    assert returned == pdf_path
+    assert pdf_path.exists()
+    raw_bytes = pdf_path.read_bytes()
+    assert raw_bytes.startswith(b"%PDF-")
+    assert len(raw_bytes) > 500
+
+
+def test_send_telegram_document_uploads_pdf_and_validates_inputs(
+    tmp_path: Path,
+) -> None:
+    pdf_path = tmp_path / "MacroPulse_2026-12-10.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4 sample")
+
+    ok_resp = MagicMock()
+    ok_resp.raise_for_status.return_value = None
+    mock_http = MagicMock(spec=httpx.Client)
+    mock_http.post.return_value = ok_resp
+
+    send_telegram_document(
+        pdf_path,
+        caption="Reporte diario",
+        bot_token="tok-1",
+        chat_id="chat-1",
+        client=mock_http,
+    )
+
+    mock_http.post.assert_called_once()
+    call_args = mock_http.post.call_args
+    assert call_args.args[0] == "https://api.telegram.org/bottok-1/sendDocument"
+    assert call_args.kwargs["data"] == {"chat_id": "chat-1", "caption": "Reporte diario"}
+    filename, payload, mime = call_args.kwargs["files"]["document"]
+    assert filename == "MacroPulse_2026-12-10.pdf"
+    assert payload == b"%PDF-1.4 sample"
+    assert mime == "application/pdf"
+
+    with pytest.raises(FileNotFoundError):
+        send_telegram_document(
+            tmp_path / "missing.pdf",
+            bot_token="tok-1",
+            chat_id="chat-1",
+            client=mock_http,
+        )
 
 
 def test_main_succeeds_and_warns_when_telegram_unconfigured(

@@ -2,11 +2,13 @@
 
 from calendar import timegm
 from datetime import UTC, datetime, timedelta
+from difflib import SequenceMatcher
 from html import unescape
 import logging
 import re
 from typing import Any
-from urllib.parse import urlencode, urlparse
+import unicodedata
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import feedparser
 import httpx
@@ -24,6 +26,23 @@ DEFAULT_FETCH_TIMEOUT_SECONDS: float = 15.0
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
+_WORD_RE = re.compile(r"[a-z0-9]+")
+
+DEFAULT_SIMILARITY_THRESHOLD: float = 0.6
+_TRACKING_PARAM_NAMES: frozenset[str] = frozenset(
+    {"fbclid", "gclid", "ref", "mc_cid", "mc_eid", "oc"}
+)
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        # Spanish
+        "a", "al", "con", "de", "del", "el", "en", "es", "la", "las", "lo",
+        "los", "para", "por", "que", "se", "su", "sus", "un", "una", "unos",
+        "unas", "y", "o",
+        # English
+        "a", "an", "and", "at", "by", "for", "from", "in", "is", "of", "on",
+        "or", "the", "to", "with",
+    }
+)
 
 
 def _strip_html(raw: str) -> str:
@@ -275,3 +294,130 @@ def fetch_rss_feeds(
             active_client.close()
 
     return collected
+
+
+def normalize_url(url: str) -> str:
+    """Normalize an HTTP/HTTPS URL for exact deduplication.
+
+    Lowercases scheme and hostname, removes URL fragments, strips trailing
+    slashes on non-root paths, removes common tracking query parameters
+    (``utm_*``, ``fbclid``, ``gclid``, ``ref``, ``mc_cid``, ``mc_eid``, ``oc``),
+    and sorts remaining query parameters deterministically.
+    """
+    parsed = urlparse(url.strip())
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    path = parsed.path.rstrip("/") if parsed.path != "/" else "/"
+    if not path:
+        path = ""
+
+    filtered_params = sorted(
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if not key.lower().startswith("utm_") and key.lower() not in _TRACKING_PARAM_NAMES
+    )
+    query = urlencode(filtered_params)
+    return urlunparse((scheme, netloc, path, "", query, ""))
+
+
+def _normalize_headline_tokens(text: str) -> list[str]:
+    """Strip accents, lowercase, remove punctuation and common stopwords."""
+    decomposed = unicodedata.normalize("NFKD", text.lower())
+    ascii_text = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    tokens = _WORD_RE.findall(ascii_text)
+    filtered = [tok for tok in tokens if tok not in _STOPWORDS]
+    return filtered or tokens
+
+
+def headline_similarity(a: str, b: str) -> float:
+    """Return similarity score in ``[0.0, 1.0]`` between two headlines.
+
+    Combines normalized token Jaccard overlap and ``SequenceMatcher`` ratio
+    after accent stripping, lowercasing, and stopword removal.
+    """
+    tokens_a = _normalize_headline_tokens(a)
+    tokens_b = _normalize_headline_tokens(b)
+    if not tokens_a or not tokens_b:
+        return 0.0
+
+    set_a = set(tokens_a)
+    set_b = set(tokens_b)
+    jaccard = len(set_a & set_b) / len(set_a | set_b)
+    seq_ratio = SequenceMatcher(None, " ".join(tokens_a), " ".join(tokens_b)).ratio()
+    return max(jaccard, (jaccard + seq_ratio) / 2.0)
+
+
+def _item_quality_key(item: NewsItem) -> tuple[int, float]:
+    """Rank items so richer summaries and newer timestamps win cluster selection."""
+    ts = item.published_at.timestamp() if item.published_at is not None else 0.0
+    return (len(item.summary), ts)
+
+
+def deduplicate_items(
+    items: list[NewsItem],
+    *,
+    similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
+) -> list[NewsItem]:
+    """Remove exact URL duplicates and cluster near-duplicate headlines.
+
+    For each cluster of similar stories, selects the most informative item as
+    the representative and stores the other cluster members' distinct URLs in
+    ``representative.related_urls``.
+    """
+    if not (0.0 < similarity_threshold <= 1.0):
+        raise ValueError("similarity_threshold must be in (0.0, 1.0].")
+
+    if not items:
+        return []
+
+    # Step 1: Collapse exact URL duplicates after normalization.
+    by_url: dict[str, NewsItem] = {}
+    ordered_urls: list[str] = []
+    for item in items:
+        norm = normalize_url(item.url)
+        if norm not in by_url:
+            by_url[norm] = item
+            ordered_urls.append(norm)
+        elif _item_quality_key(item) > _item_quality_key(by_url[norm]):
+            by_url[norm] = item
+
+    unique_items = [by_url[u] for u in ordered_urls]
+
+    # Step 2: Cluster similar headlines and keep best representative per cluster.
+    clusters: list[list[NewsItem]] = []
+    for item in unique_items:
+        matched_cluster: list[NewsItem] | None = None
+        for cluster in clusters:
+            if any(
+                headline_similarity(item.title, existing.title) >= similarity_threshold
+                for existing in cluster
+            ):
+                matched_cluster = cluster
+                break
+        if matched_cluster is not None:
+            matched_cluster.append(item)
+        else:
+            clusters.append([item])
+
+    results: list[NewsItem] = []
+    for cluster in clusters:
+        best = max(cluster, key=_item_quality_key)
+        best_norm_url = normalize_url(best.url)
+        related: list[str] = []
+        seen_related: set[str] = {best_norm_url}
+
+        for existing_rel in best.related_urls:
+            rel_norm = normalize_url(existing_rel)
+            if rel_norm not in seen_related:
+                related.append(existing_rel)
+                seen_related.add(rel_norm)
+
+        for member in cluster:
+            member_norm = normalize_url(member.url)
+            if member_norm not in seen_related:
+                related.append(member.url)
+                seen_related.add(member_norm)
+
+        results.append(best.model_copy(update={"related_urls": related}))
+
+    return results

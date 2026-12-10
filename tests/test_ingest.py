@@ -11,9 +11,12 @@ from src.ingest import (
     DEFAULT_RSS_QUERY,
     NewsItem,
     build_google_news_rss_url,
+    deduplicate_items,
     fetch_rss_feeds,
     filter_recent_items,
     get_default_rss_urls,
+    headline_similarity,
+    normalize_url,
     parse_rss_feed,
 )
 
@@ -212,3 +215,102 @@ def test_fetch_rss_feeds_isolates_per_feed_errors() -> None:
 
     assert len(items) == 2
     assert mock_client.get.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# normalize_url, headline_similarity & deduplicate_items (#13)
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_url_strips_tracking_params_fragments_and_normalizes_case() -> None:
+    url_a = (
+        "HTTPS://Example.COM/economia/nota/?utm_source=google&id=42"
+        "&utm_medium=rss&fbclid=abc&page=2#section"
+    )
+    url_b = "https://example.com/economia/nota?page=2&id=42&oc=5&ref=home"
+
+    assert normalize_url(url_a) == "https://example.com/economia/nota?id=42&page=2"
+    assert normalize_url(url_a) == normalize_url(url_b)
+
+
+def test_headline_similarity_handles_accents_paraphrases_and_unrelated_titles() -> None:
+    identical_accent = headline_similarity(
+        "La inflación en Córdoba subió 2,8% en noviembre",
+        "La inflacion en Cordoba subio 2,8% en noviembre",
+    )
+    similar_paraphrase = headline_similarity(
+        "Inflación en Córdoba: el IPC subió 2,8% en noviembre",
+        "El IPC de Córdoba subió 2,8% en noviembre según Estadísticas",
+    )
+    unrelated = headline_similarity(
+        "La inflación en Córdoba subió 2,8% en noviembre",
+        "Nuevo récord de exportaciones automotrices hacia Brasil",
+    )
+
+    assert identical_accent == pytest.approx(1.0)
+    assert similar_paraphrase >= 0.6
+    assert unrelated < 0.3
+
+
+@pytest.mark.parametrize("bad_threshold", [0.0, -0.5, 1.1])
+def test_deduplicate_items_rejects_invalid_threshold(bad_threshold: float) -> None:
+    with pytest.raises(ValueError, match="similarity_threshold"):
+        deduplicate_items([], similarity_threshold=bad_threshold)
+
+
+def test_deduplicate_items_collapses_exact_urls_keeping_richer_summary() -> None:
+    t1 = datetime(2026, 12, 10, 10, 0, 0, tzinfo=UTC)
+    short_item = NewsItem(
+        title="Inflación Córdoba 2,8%",
+        source="Medio A",
+        published_at=t1,
+        summary="Breve.",
+        url="https://example.com/nota?utm_source=rss",
+    )
+    rich_item = NewsItem(
+        title="Inflación Córdoba 2,8%",
+        source="Medio A",
+        published_at=t1,
+        summary="Resumen mucho más completo sobre el índice de precios en Córdoba.",
+        url="https://example.com/nota?fbclid=xyz#top",
+    )
+
+    deduped = deduplicate_items([short_item, rich_item])
+
+    assert len(deduped) == 1
+    assert deduped[0].summary == rich_item.summary
+    assert deduped[0].related_urls == []
+
+
+def test_deduplicate_items_clusters_similar_headlines_and_records_related_urls() -> None:
+    t1 = datetime(2026, 12, 10, 11, 0, 0, tzinfo=UTC)
+    item1 = NewsItem(
+        title="La inflación en Córdoba subió 2,8% en noviembre",
+        source="La Voz",
+        published_at=t1,
+        summary="Corto.",
+        url="https://lavoz.example.com/inflacion-nov",
+    )
+    item2 = NewsItem(
+        title="Inflación en Córdoba: subió 2,8% en noviembre",
+        source="Cadena 3",
+        published_at=t1,
+        summary="Detalle completo de alimentos y servicios en la provincia de Córdoba.",
+        url="https://cadena3.example.com/inflacion-cba",
+    )
+    unrelated = NewsItem(
+        title="Exportaciones automotrices de Córdoba crecieron 12% interanual",
+        source="Infonegocios",
+        published_at=t1,
+        summary="El sector automotor lideró los despachos.",
+        url="https://infonegocios.example.com/autos",
+    )
+
+    deduped = deduplicate_items([item1, item2, unrelated], similarity_threshold=0.6)
+
+    assert len(deduped) == 2
+    assert deduped[0].source == "Cadena 3"
+    assert deduped[0].url == "https://cadena3.example.com/inflacion-cba"
+    assert deduped[0].related_urls == ["https://lavoz.example.com/inflacion-nov"]
+    assert deduped[1].source == "Infonegocios"
+    assert deduped[1].related_urls == []

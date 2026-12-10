@@ -35,3 +35,11 @@ Description: Extend `src/extractor.py` to extract token usage metadata from each
 ## 9. Build the CLI orchestrator and JSONL output pipeline
 Goal: Implement `src/main.py` to batch-process `.txt` files from `data/`, write `output/resultados.jsonl`, and print a metrics summary.
 Description: Build `src/main.py` to read all `.txt` files in `data/`, invoke the extractor for each file, and write each validated result as one JSON line in `output/resultados.jsonl` while catching per-file errors so one failure does not halt the batch. Print a concise summary report showing processed files, failures, total tokens, and estimated cost. Add integration tests using temporary directories and a mocked extractor to verify JSONL formatting and error isolation.
+
+## 10. Add conversation history and context window manager
+Goal: Implement multi-turn conversation history and sliding-window context management over extracted news records in `src/chat.py`.
+Description: Create `src/chat.py` with helpers to load validated `ExtractionResult` records from a JSONL file, build a grounded chat system prompt, maintain multi-turn `user_input` / `model_output` conversation history, estimate token usage, and trim the oldest conversation turns when approaching a configurable `max_context_tokens` budget while preserving the base news context and latest user message. Reuse Gemini client initialization, retry handling, and token/cost tracking from `src/extractor.py`, and add offline unit tests in `tests/test_chat.py`.
+
+## 11. Build interactive chat CLI over extracted news
+Goal: Add an interactive CLI entrypoint (`uv run python -m src.chat`) for multi-turn Q&A over `output/resultados.jsonl`.
+Description: Extend `src/chat.py` with argument parsing (`--input-file`, `--model`, `--max-context-tokens`), an interactive prompt loop that displays per-turn token usage, active/trimmed turn counts, and cumulative session cost, plus built-in `/history`, `/reset`, and `/exit` commands. Handle missing or empty JSONL files and per-turn API errors gracefully without crashing the session, and add offline CLI unit tests in `tests/test_chat.py`.

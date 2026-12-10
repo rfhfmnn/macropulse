@@ -9,13 +9,18 @@ from google.genai import _interactions
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from src.prompts import SYSTEM_PROMPT, build_extraction_prompt
-from src.schemas import EconomicNewsExtraction
+from src.schemas import EconomicNewsExtraction, UsageMetrics
 
 DEFAULT_MODEL: str = "gemini-3.8-flash"
 API_KEY_ENV_VAR: str = "GEMINI_API_KEY"
 DEFAULT_MAX_RETRIES: int = 3
 DEFAULT_RETRY_MIN_WAIT_SECONDS: float = 1.0
 DEFAULT_RETRY_MAX_WAIT_SECONDS: float = 10.0
+
+# Configurable reference pricing (USD per 1M tokens) for gemini-3.8-flash
+# (standard Gemini Flash tier rates; override via helper arguments if needed).
+INPUT_COST_PER_1M_TOKENS: float = 0.15
+OUTPUT_COST_PER_1M_TOKENS: float = 0.60
 
 
 def is_retryable_error(exc: BaseException) -> bool:
@@ -133,12 +138,75 @@ def generate_text(
     return interaction.output_text
 
 
-def extract_news(
+def _read_non_negative_int(obj: Any, *attr_names: str) -> int | None:
+    """Read the first non-negative integer attribute found on ``obj``."""
+    for name in attr_names:
+        value = getattr(obj, name, None)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    return None
+
+
+def calculate_usage_metrics(
+    usage: Any,
+    input_cost_per_1m_tokens: float = INPUT_COST_PER_1M_TOKENS,
+    output_cost_per_1m_tokens: float = OUTPUT_COST_PER_1M_TOKENS,
+) -> UsageMetrics:
+    """Convert a Gemini interaction ``usage`` object into ``UsageMetrics``.
+
+    Reads ``total_input_tokens``, ``total_output_tokens``, and ``total_tokens``
+    (matching ``google.genai.interactions.Usage``), with fallbacks to
+    ``input_tokens`` and ``output_tokens``. Missing or ``None`` metadata safely
+    defaults to ``0`` counts and ``0.0`` USD cost. When ``total_tokens`` is
+    absent, it is computed as ``input_tokens + output_tokens``.
+    """
+    if usage is None:
+        return UsageMetrics()
+
+    input_tokens = _read_non_negative_int(usage, "total_input_tokens", "input_tokens")
+    output_tokens = _read_non_negative_int(
+        usage, "total_output_tokens", "output_tokens"
+    )
+    total_tokens = _read_non_negative_int(usage, "total_tokens")
+
+    resolved_input = input_tokens if input_tokens is not None else 0
+    resolved_output = output_tokens if output_tokens is not None else 0
+    resolved_total = (
+        total_tokens if total_tokens is not None else resolved_input + resolved_output
+    )
+
+    estimated_cost_usd = (
+        (resolved_input / 1_000_000) * input_cost_per_1m_tokens
+        + (resolved_output / 1_000_000) * output_cost_per_1m_tokens
+    )
+
+    return UsageMetrics(
+        input_tokens=resolved_input,
+        output_tokens=resolved_output,
+        total_tokens=resolved_total,
+        estimated_cost_usd=estimated_cost_usd,
+    )
+
+
+def aggregate_usage_metrics(metrics_list: list[UsageMetrics]) -> UsageMetrics:
+    """Sum token counts and estimated USD cost across multiple ``UsageMetrics``."""
+    if not metrics_list:
+        return UsageMetrics()
+
+    return UsageMetrics(
+        input_tokens=sum(metric.input_tokens for metric in metrics_list),
+        output_tokens=sum(metric.output_tokens for metric in metrics_list),
+        total_tokens=sum(metric.total_tokens for metric in metrics_list),
+        estimated_cost_usd=sum(metric.estimated_cost_usd for metric in metrics_list),
+    )
+
+
+def extract_news_with_usage(
     raw_text: str,
     client: genai.Client | None = None,
     model: str = DEFAULT_MODEL,
-) -> EconomicNewsExtraction:
-    """Extract a strictly validated economic news record from raw article text.
+) -> tuple[EconomicNewsExtraction, UsageMetrics]:
+    """Extract a validated economic news record and its token/cost usage metrics.
 
     Args:
         raw_text: Raw plain-text content of an economic news article.
@@ -147,8 +215,8 @@ def extract_news(
         model: Gemini model identifier to target. Defaults to ``DEFAULT_MODEL``.
 
     Returns:
-        A validated ``EconomicNewsExtraction`` instance parsed from the model's
-        structured JSON response.
+        A tuple ``(extraction, usage_metrics)`` with the validated
+        ``EconomicNewsExtraction`` and populated ``UsageMetrics``.
 
     Raises:
         ValueError: If ``raw_text`` is empty/whitespace-only or if the model
@@ -175,4 +243,33 @@ def extract_news(
     if output_text is None or not output_text.strip():
         raise ValueError("Gemini API interaction returned empty or missing JSON output.")
 
-    return EconomicNewsExtraction.model_validate_json(output_text)
+    extraction = EconomicNewsExtraction.model_validate_json(output_text)
+    usage_metrics = calculate_usage_metrics(getattr(interaction, "usage", None))
+    return extraction, usage_metrics
+
+
+def extract_news(
+    raw_text: str,
+    client: genai.Client | None = None,
+    model: str = DEFAULT_MODEL,
+) -> EconomicNewsExtraction:
+    """Extract a strictly validated economic news record from raw article text.
+
+    Args:
+        raw_text: Raw plain-text content of an economic news article.
+        client: Optional pre-configured ``genai.Client``. If omitted, a client
+            is created via ``create_client()``.
+        model: Gemini model identifier to target. Defaults to ``DEFAULT_MODEL``.
+
+    Returns:
+        A validated ``EconomicNewsExtraction`` instance parsed from the model's
+        structured JSON response.
+
+    Raises:
+        ValueError: If ``raw_text`` is empty/whitespace-only or if the model
+            returns ``None`` or blank text output.
+        pydantic.ValidationError: If the returned JSON is malformed or violates
+            the ``EconomicNewsExtraction`` schema.
+    """
+    extraction, _ = extract_news_with_usage(raw_text, client=client, model=model)
+    return extraction

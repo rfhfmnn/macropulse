@@ -13,13 +13,18 @@ from src import extractor
 from src.extractor import (
     DEFAULT_MAX_RETRIES,
     DEFAULT_MODEL,
+    INPUT_COST_PER_1M_TOKENS,
+    OUTPUT_COST_PER_1M_TOKENS,
+    aggregate_usage_metrics,
+    calculate_usage_metrics,
     create_client,
     extract_news,
+    extract_news_with_usage,
     generate_text,
     is_retryable_error,
 )
 from src.prompts import SYSTEM_PROMPT, build_extraction_prompt
-from src.schemas import EconomicIndicator, EconomicNewsExtraction
+from src.schemas import EconomicIndicator, EconomicNewsExtraction, UsageMetrics
 
 
 def test_default_model_is_gemini_3_8_flash() -> None:
@@ -562,3 +567,186 @@ def test_generate_text_retries_transient_error_and_succeeds(
     assert result == "Recovered response"
     assert mock_client.interactions.create.call_count == 2
     assert mock_sleep.call_count == 1
+
+
+def test_pricing_constants_are_positive_numbers() -> None:
+    assert INPUT_COST_PER_1M_TOKENS > 0
+    assert OUTPUT_COST_PER_1M_TOKENS > 0
+
+
+def test_calculate_usage_metrics_from_interactions_usage_object() -> None:
+    usage = SimpleNamespace(
+        total_input_tokens=2_000,
+        total_output_tokens=500,
+        total_tokens=2_500,
+    )
+
+    metrics = calculate_usage_metrics(usage)
+
+    expected_cost = (
+        (2_000 / 1_000_000) * INPUT_COST_PER_1M_TOKENS
+        + (500 / 1_000_000) * OUTPUT_COST_PER_1M_TOKENS
+    )
+    assert metrics.input_tokens == 2_000
+    assert metrics.output_tokens == 500
+    assert metrics.total_tokens == 2_500
+    assert metrics.estimated_cost_usd == pytest.approx(expected_cost)
+
+
+def test_calculate_usage_metrics_supports_custom_pricing_and_fallback_attr_names() -> (
+    None
+):
+    usage = SimpleNamespace(input_tokens=1_000_000, output_tokens=500_000)
+
+    metrics = calculate_usage_metrics(
+        usage,
+        input_cost_per_1m_tokens=0.20,
+        output_cost_per_1m_tokens=0.80,
+    )
+
+    assert metrics.input_tokens == 1_000_000
+    assert metrics.output_tokens == 500_000
+    assert metrics.total_tokens == 1_500_000
+    assert metrics.estimated_cost_usd == pytest.approx(0.60)
+
+
+def test_calculate_usage_metrics_computes_total_tokens_when_absent() -> None:
+    usage = SimpleNamespace(
+        total_input_tokens=1_200,
+        total_output_tokens=300,
+        total_tokens=None,
+    )
+
+    metrics = calculate_usage_metrics(usage)
+
+    assert metrics.input_tokens == 1_200
+    assert metrics.output_tokens == 300
+    assert metrics.total_tokens == 1_500
+
+
+@pytest.mark.parametrize(
+    "usage_obj, expected_input, expected_output, expected_total",
+    [
+        (None, 0, 0, 0),
+        (SimpleNamespace(), 0, 0, 0),
+        (
+            SimpleNamespace(
+                total_input_tokens=None,
+                total_output_tokens=None,
+                total_tokens=None,
+            ),
+            0,
+            0,
+            0,
+        ),
+        (
+            SimpleNamespace(total_input_tokens=400, total_output_tokens=None),
+            400,
+            0,
+            400,
+        ),
+        (
+            SimpleNamespace(total_input_tokens=None, total_output_tokens=150),
+            0,
+            150,
+            150,
+        ),
+    ],
+)
+def test_calculate_usage_metrics_handles_missing_or_partial_metadata(
+    usage_obj: object,
+    expected_input: int,
+    expected_output: int,
+    expected_total: int,
+) -> None:
+    metrics = calculate_usage_metrics(usage_obj)
+
+    expected_cost = (
+        (expected_input / 1_000_000) * INPUT_COST_PER_1M_TOKENS
+        + (expected_output / 1_000_000) * OUTPUT_COST_PER_1M_TOKENS
+    )
+    assert metrics.input_tokens == expected_input
+    assert metrics.output_tokens == expected_output
+    assert metrics.total_tokens == expected_total
+    assert metrics.estimated_cost_usd == pytest.approx(expected_cost)
+
+
+def test_aggregate_usage_metrics_sums_multiple_records() -> None:
+    metrics_list = [
+        UsageMetrics(
+            input_tokens=1_000,
+            output_tokens=200,
+            total_tokens=1_200,
+            estimated_cost_usd=0.00027,
+        ),
+        UsageMetrics(
+            input_tokens=2_500,
+            output_tokens=500,
+            total_tokens=3_000,
+            estimated_cost_usd=0.000675,
+        ),
+    ]
+
+    aggregated = aggregate_usage_metrics(metrics_list)
+
+    assert aggregated.input_tokens == 3_500
+    assert aggregated.output_tokens == 700
+    assert aggregated.total_tokens == 4_200
+    assert aggregated.estimated_cost_usd == pytest.approx(0.000945)
+
+
+def test_aggregate_usage_metrics_returns_zeroed_metrics_for_empty_list() -> None:
+    aggregated = aggregate_usage_metrics([])
+
+    assert aggregated == UsageMetrics(
+        input_tokens=0,
+        output_tokens=0,
+        total_tokens=0,
+        estimated_cost_usd=0.0,
+    )
+
+
+def test_extract_news_with_usage_returns_extraction_and_populated_metrics() -> None:
+    payload = _valid_extraction_payload()
+    mock_client = MagicMock()
+    mock_client.interactions.create.return_value = SimpleNamespace(
+        output_text=json.dumps(payload),
+        usage=SimpleNamespace(
+            total_input_tokens=1_500,
+            total_output_tokens=400,
+            total_tokens=1_900,
+        ),
+    )
+
+    extraction, usage = extract_news_with_usage(
+        "Central bank held policy rate at 4.50%.",
+        client=mock_client,
+    )
+
+    expected_cost = (
+        (1_500 / 1_000_000) * INPUT_COST_PER_1M_TOKENS
+        + (400 / 1_000_000) * OUTPUT_COST_PER_1M_TOKENS
+    )
+    assert isinstance(extraction, EconomicNewsExtraction)
+    assert extraction.headline == payload["headline"]
+    assert isinstance(usage, UsageMetrics)
+    assert usage.input_tokens == 1_500
+    assert usage.output_tokens == 400
+    assert usage.total_tokens == 1_900
+    assert usage.estimated_cost_usd == pytest.approx(expected_cost)
+
+
+def test_extract_news_with_usage_falls_back_to_zero_when_usage_missing() -> None:
+    payload = _valid_extraction_payload()
+    mock_client = MagicMock()
+    mock_client.interactions.create.return_value = SimpleNamespace(
+        output_text=json.dumps(payload),
+    )
+
+    extraction, usage = extract_news_with_usage(
+        "Central bank held policy rate at 4.50%.",
+        client=mock_client,
+    )
+
+    assert extraction.headline == payload["headline"]
+    assert usage == UsageMetrics()

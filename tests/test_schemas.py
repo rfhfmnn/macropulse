@@ -218,3 +218,39 @@ def test_economic_news_extraction_json_schema() -> None:
         assert expected_field in properties
         assert "description" in properties[expected_field]
     assert set(schema.get("required", [])) >= {"headline", "sentiment", "summary"}
+
+
+def test_extraction_result_source_url_and_is_partial_defaults_and_roundtrip() -> None:
+    extraction = EconomicNewsExtraction(
+        headline="Inflation in Córdoba rose 2.8%",
+        publication_date="2026-12-10",
+        entities=["INE"],
+        indicators=[],
+        sentiment="mixed",
+        summary="CPI rose 2.8% in November.",
+    )
+    # Backward-compatible defaults when omitted
+    legacy = ExtractionResult(source_file="01_cpi.txt", extraction=extraction)
+    assert legacy.source_url is None
+    assert legacy.is_partial is False
+
+    # Legacy JSON without source_url / is_partial still validates cleanly
+    legacy_json = (
+        '{"source_file":"01_cpi.txt","extraction":'
+        + extraction.model_dump_json()
+        + ',"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"estimated_cost_usd":0.0}}'
+    )
+    parsed_legacy = ExtractionResult.model_validate_json(legacy_json)
+    assert parsed_legacy.source_url is None
+    assert parsed_legacy.is_partial is False
+
+    # Populated source_url & is_partial serialize and deserialize cleanly
+    ingested = ExtractionResult(
+        source_file="2026-12-10_cpi.txt",
+        extraction=extraction,
+        source_url="https://lavoz.example.com/inflacion",
+        is_partial=True,
+    )
+    restored = ExtractionResult.model_validate_json(ingested.model_dump_json())
+    assert restored.source_url == "https://lavoz.example.com/inflacion"
+    assert restored.is_partial is True

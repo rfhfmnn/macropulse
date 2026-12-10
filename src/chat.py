@@ -104,7 +104,11 @@ def build_chat_system_instruction(records: list[ExtractionResult]) -> str:
             "If the requested information is missing from the provided records, state "
             "clearly that it is not available in the loaded articles."
         ),
-        "Keep answers concise, factual, and cite the relevant source_file when helpful.",
+        (
+            "Keep answers concise, factual, cite the relevant source_file, and include "
+            "the article's source_url whenever available (especially when an article is "
+            "marked as summary_only / partial so the user can open the original link)."
+        ),
         "",
         "=== Extracted Economic News Records ===",
     ]
@@ -130,9 +134,15 @@ def build_chat_system_instruction(records: list[ExtractionResult]) -> str:
             else:
                 indicators_text = "none"
 
-            sections.extend(
+            record_lines = [
+                f"[{index}] source_file: {record.source_file}",
+            ]
+            if record.source_url:
+                record_lines.append(f"    source_url: {record.source_url}")
+            if record.is_partial:
+                record_lines.append("    access: summary_only (partial)")
+            record_lines.extend(
                 [
-                    f"[{index}] source_file: {record.source_file}",
                     f"    headline: {ext.headline}",
                     f"    publication_date: {pub_date}",
                     f"    sentiment: {ext.sentiment}",
@@ -141,6 +151,7 @@ def build_chat_system_instruction(records: list[ExtractionResult]) -> str:
                     f"    summary: {ext.summary}",
                 ]
             )
+            sections.extend(record_lines)
 
     return "\n".join(sections)
 

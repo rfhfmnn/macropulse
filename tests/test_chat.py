@@ -168,6 +168,20 @@ def test_build_chat_system_instruction_includes_record_fields() -> None:
     assert "not available" in prompt.lower() or "missing" in prompt.lower()
 
 
+def test_build_chat_system_instruction_includes_source_url_and_partial_status() -> None:
+    record = _sample_record(source_file="2026-12-10_inflacion.txt").model_copy(
+        update={
+            "source_url": "https://lavoz.example.com/inflacion",
+            "is_partial": True,
+        }
+    )
+
+    prompt = build_chat_system_instruction([record])
+
+    assert "source_url: https://lavoz.example.com/inflacion" in prompt
+    assert "access: summary_only (partial)" in prompt
+
+
 @pytest.mark.parametrize("blank", ["", " ", "\n\t  "])
 def test_estimate_tokens_returns_zero_for_empty_or_whitespace(blank: str) -> None:
     assert estimate_tokens(blank) == 0

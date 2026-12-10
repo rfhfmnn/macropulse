@@ -47,6 +47,40 @@ def discover_txt_files(input_dir: Path) -> list[Path]:
     )
 
 
+def parse_article_metadata(raw_text: str) -> tuple[str | None, bool]:
+    """Extract optional ``(source_url, is_partial)`` from an ingested ``.txt`` header.
+
+    Ingested files produced by ``src.ingest`` begin with ``Key: Value`` header
+    lines terminated by a ``---`` separator line. Plain ``.txt`` files without
+    that header block safely return ``(None, False)``.
+    """
+    lines = raw_text.splitlines()
+    separator_index: int | None = None
+    for idx, line in enumerate(lines):
+        if line.strip() == "---":
+            separator_index = idx
+            break
+
+    if separator_index is None or separator_index == 0:
+        return None, False
+
+    source_url: str | None = None
+    is_partial: bool = False
+
+    for header_line in lines[:separator_index]:
+        if ":" not in header_line:
+            continue
+        key, value = header_line.split(":", 1)
+        norm_key = key.strip().lower()
+        norm_val = value.strip()
+        if norm_key == "url" and norm_val:
+            source_url = norm_val
+        elif norm_key == "access" and norm_val.lower() == "summary_only":
+            is_partial = True
+
+    return source_url, is_partial
+
+
 def process_directory(
     input_dir: Path = DEFAULT_INPUT_DIR,
     output_file: Path = DEFAULT_OUTPUT_FILE,
@@ -107,11 +141,14 @@ def process_directory(
                 if not raw_text.strip():
                     raise ValueError("File is empty or contains only whitespace.")
 
+                source_url, is_partial = parse_article_metadata(raw_text)
                 extraction, usage = active_extractor(raw_text)
                 record = ExtractionResult(
                     source_file=file_path.name,
                     extraction=extraction,
                     usage=usage,
+                    source_url=source_url,
+                    is_partial=is_partial,
                 )
                 handle.write(record.model_dump_json() + "\n")
                 handle.flush()

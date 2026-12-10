@@ -11,6 +11,7 @@ from src.main import (
     BatchSummary,
     discover_txt_files,
     main,
+    parse_article_metadata,
     process_directory,
 )
 from src.schemas import (
@@ -110,7 +111,13 @@ def test_process_directory_writes_valid_jsonl_and_ignores_non_txt(
 
     # Verify each line is also raw valid JSON with expected top-level keys.
     parsed_first = json.loads(lines[0])
-    assert set(parsed_first.keys()) == {"source_file", "extraction", "usage"}
+    assert set(parsed_first.keys()) == {
+        "source_file",
+        "extraction",
+        "usage",
+        "source_url",
+        "is_partial",
+    }
 
 
 def test_process_directory_isolates_per_file_errors_and_continues_batch(
@@ -341,3 +348,63 @@ def test_process_directory_prints_live_progress_per_file(
     assert "(123 tokens)" in out
     assert "[2/2] Processing 02_b.txt (gemini-3.5-flash-lite)..." in out
     assert "[2/2] Done 02_b.txt in " in out
+
+
+def test_parse_article_metadata_extracts_url_and_partial_flag() -> None:
+    ingested_partial = (
+        "Source: La Voz\n"
+        "Date: 2026-12-10\n"
+        "URL: https://lavoz.example.com/economia/nota\n"
+        "Access: summary_only\n"
+        "---\n"
+        "Titular de prueba\n\nResumen público."
+    )
+    ingested_full = (
+        "Source: Cadena 3\n"
+        "URL: https://cadena3.example.com/economia/nota\n"
+        "Access: full\n"
+        "---\n"
+        "Cuerpo completo."
+    )
+    plain_fixture = "Headline: CPI rose 3.2%\nBody text without header."
+
+    assert parse_article_metadata(ingested_partial) == (
+        "https://lavoz.example.com/economia/nota",
+        True,
+    )
+    assert parse_article_metadata(ingested_full) == (
+        "https://cadena3.example.com/economia/nota",
+        False,
+    )
+    assert parse_article_metadata(plain_fixture) == (None, False)
+
+
+def test_process_directory_propagates_source_url_and_is_partial_to_jsonl(
+    tmp_path: Path,
+) -> None:
+    input_dir = tmp_path / "data"
+    input_dir.mkdir()
+    (input_dir / "01_ingested.txt").write_text(
+        "Source: La Voz\nURL: https://lavoz.example.com/nota\nAccess: summary_only\n---\nCPI rose 2.8%.",
+        encoding="utf-8",
+    )
+    (input_dir / "02_plain.txt").write_text("GDP grew 2.1%.", encoding="utf-8")
+    output_file = tmp_path / "output" / "resultados.jsonl"
+
+    def fake_extractor(_raw_text: str) -> tuple[EconomicNewsExtraction, UsageMetrics]:
+        return _sample_extraction("Headline"), UsageMetrics(total_tokens=100)
+
+    process_directory(
+        input_dir=input_dir,
+        output_file=output_file,
+        extractor_fn=fake_extractor,
+    )
+
+    records = [
+        ExtractionResult.model_validate_json(line)
+        for line in output_file.read_text(encoding="utf-8").splitlines()
+    ]
+    assert records[0].source_url == "https://lavoz.example.com/nota"
+    assert records[0].is_partial is True
+    assert records[1].source_url is None
+    assert records[1].is_partial is False

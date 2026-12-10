@@ -130,6 +130,14 @@ class ExtractionResult(BaseModel):
         default_factory=UsageMetrics,
         description="Token usage and estimated cost metrics for this extraction.",
     )
+    source_url: str | None = Field(
+        default=None,
+        description="Original article URL when ingested from an RSS feed, or null.",
+    )
+    is_partial: bool = Field(
+        default=False,
+        description="True when only a public RSS summary was available (e.g., paywalled article).",
+    )
 
     @field_validator("source_file")
     @classmethod

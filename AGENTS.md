@@ -74,9 +74,9 @@ pm (groom issue) ──▶ software-engineer (implement, test, commit) ──▶
 
 ## Workflow & Process
 
-1. **One GitHub issue at a time**
+1. **One GitHub issue at a time (end-to-end)**
    - Work on a single GitHub issue per task/session.
-   - Groom the issue with `pm` before implementation, implement with `software-engineer`, and verify/close with `qa-engineer`.
+   - When asked to implement an issue, run the **full lifecycle automatically** without waiting for a separate prompt to start QA: groom with `pm` (if not already groomed) → implement, test, and commit with `software-engineer` → verify against acceptance criteria, post the QA verdict, and close on `## QA: PASS` with `qa-engineer` (fixing and re-verifying if `FAIL`).
    - Keep changes strictly scoped to that issue; avoid unrelated refactors or premature features.
 
 2. **Read acceptance criteria before starting and before closing**

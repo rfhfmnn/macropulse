@@ -1,15 +1,68 @@
 """Gemini API client initialization, text generation, and structured extraction."""
 
 import os
+from typing import Any
 
 from dotenv import load_dotenv
 from google import genai
+from google.genai import _interactions
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from src.prompts import SYSTEM_PROMPT, build_extraction_prompt
 from src.schemas import EconomicNewsExtraction
 
 DEFAULT_MODEL: str = "gemini-3.8-flash"
 API_KEY_ENV_VAR: str = "GEMINI_API_KEY"
+DEFAULT_MAX_RETRIES: int = 3
+DEFAULT_RETRY_MIN_WAIT_SECONDS: float = 1.0
+DEFAULT_RETRY_MAX_WAIT_SECONDS: float = 10.0
+
+
+def is_retryable_error(exc: BaseException) -> bool:
+    """Return True only for transient network, rate-limit, or 5xx server errors.
+
+    Retryable errors include:
+    - Built-in ``TimeoutError`` and ``ConnectionError`` subclasses.
+    - Transient Gemini SDK connection/timeout errors.
+    - Errors carrying an HTTP status code (``status_code`` or ``code``) of
+      429 (Too Many Requests) or any 5xx server error (500-599).
+
+    Permanent client errors (such as HTTP 400/401/403/404), configuration
+    errors (``ValueError``), and schema validation errors
+    (``pydantic.ValidationError``) return ``False`` so they fail fast.
+    """
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+
+    if isinstance(
+        exc,
+        (_interactions.APIConnectionError, _interactions.APITimeoutError),
+    ):
+        return True
+
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        status_code = getattr(exc, "code", None)
+
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        return status_code == 429 or 500 <= status_code < 600
+
+    return False
+
+
+@retry(
+    retry=retry_if_exception(is_retryable_error),
+    stop=stop_after_attempt(DEFAULT_MAX_RETRIES),
+    wait=wait_exponential(
+        multiplier=1,
+        min=DEFAULT_RETRY_MIN_WAIT_SECONDS,
+        max=DEFAULT_RETRY_MAX_WAIT_SECONDS,
+    ),
+    reraise=True,
+)
+def _create_interaction(client: genai.Client, **kwargs: Any) -> Any:
+    """Call ``client.interactions.create`` with exponential backoff retries."""
+    return client.interactions.create(**kwargs)
 
 
 def create_client(api_key: str | None = None) -> genai.Client:
@@ -68,7 +121,8 @@ def generate_text(
         raise ValueError("prompt must not be empty or whitespace-only.")
 
     active_client = client if client is not None else create_client()
-    interaction = active_client.interactions.create(
+    interaction = _create_interaction(
+        active_client,
         model=model,
         input=stripped_prompt,
     )
@@ -105,7 +159,8 @@ def extract_news(
     prompt = build_extraction_prompt(raw_text)
     active_client = client if client is not None else create_client()
 
-    interaction = active_client.interactions.create(
+    interaction = _create_interaction(
+        active_client,
         model=model,
         input=prompt,
         system_instruction=SYSTEM_PROMPT,

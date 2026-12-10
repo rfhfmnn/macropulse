@@ -5,10 +5,19 @@ from unittest.mock import MagicMock
 
 import pytest
 from dotenv import load_dotenv as real_load_dotenv
+from google.genai import _interactions
+from google.genai import errors as genai_errors
 from pydantic import ValidationError
 
 from src import extractor
-from src.extractor import DEFAULT_MODEL, create_client, extract_news, generate_text
+from src.extractor import (
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_MODEL,
+    create_client,
+    extract_news,
+    generate_text,
+    is_retryable_error,
+)
 from src.prompts import SYSTEM_PROMPT, build_extraction_prompt
 from src.schemas import EconomicIndicator, EconomicNewsExtraction
 
@@ -369,3 +378,187 @@ def test_extract_news_raises_validation_error_on_schema_violation(
 
     with pytest.raises(ValidationError):
         extract_news("ECB kept policy unchanged.", client=mock_client)
+
+
+class _StatusCodeError(Exception):
+    """Minimal exception carrying an HTTP status_code attribute for retry tests."""
+
+    def __init__(self, status_code: int, message: str = "HTTP error") -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _valid_extraction_payload() -> dict:
+    return {
+        "headline": "Central Bank Holds Policy Rate at 4.50%",
+        "publication_date": "2025-06-01",
+        "entities": ["Central Bank"],
+        "indicators": [{"name": "Policy Rate", "value": "4.50%", "unit": "%"}],
+        "sentiment": "neutral",
+        "summary": "The central bank kept its benchmark policy rate unchanged at 4.50%.",
+    }
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        genai_errors.ClientError(429, {"error": {"message": "Too Many Requests"}}),
+        genai_errors.ServerError(500, {"error": {"message": "Internal Server Error"}}),
+        genai_errors.ServerError(502, {"error": {"message": "Bad Gateway"}}),
+        genai_errors.ServerError(503, {"error": {"message": "Service Unavailable"}}),
+        genai_errors.ServerError(504, {"error": {"message": "Gateway Timeout"}}),
+        _StatusCodeError(429, "Rate limit exceeded"),
+        _StatusCodeError(503, "Temporarily unavailable"),
+        TimeoutError("request timed out"),
+        ConnectionError("connection dropped"),
+        ConnectionResetError("peer reset connection"),
+        _interactions.APIConnectionError(request=MagicMock()),
+        _interactions.APITimeoutError(request=MagicMock()),
+    ],
+)
+def test_is_retryable_error_returns_true_for_transient_errors(
+    exc: BaseException,
+) -> None:
+    assert is_retryable_error(exc) is True
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        genai_errors.ClientError(400, {"error": {"message": "Bad Request"}}),
+        genai_errors.ClientError(401, {"error": {"message": "Unauthorized"}}),
+        genai_errors.ClientError(403, {"error": {"message": "Forbidden"}}),
+        genai_errors.ClientError(404, {"error": {"message": "Not Found"}}),
+        _StatusCodeError(400, "Bad Request"),
+        _StatusCodeError(401, "Unauthorized"),
+        _StatusCodeError(403, "Forbidden"),
+        _StatusCodeError(404, "Not Found"),
+        ValueError("invalid configuration"),
+        RuntimeError("unexpected error"),
+    ],
+)
+def test_is_retryable_error_returns_false_for_non_retryable_errors(
+    exc: BaseException,
+) -> None:
+    assert is_retryable_error(exc) is False
+
+
+def test_is_retryable_error_returns_false_for_validation_error() -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        EconomicNewsExtraction.model_validate({})
+
+    assert is_retryable_error(exc_info.value) is False
+
+
+@pytest.mark.parametrize(
+    "transient_exc",
+    [
+        genai_errors.ClientError(429, {"error": {"message": "Rate limit"}}),
+        genai_errors.ServerError(503, {"error": {"message": "Unavailable"}}),
+        TimeoutError("temporary timeout"),
+    ],
+)
+def test_extract_news_retries_transient_error_and_succeeds(
+    transient_exc: Exception,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_sleep = MagicMock()
+    monkeypatch.setattr(extractor._create_interaction.retry, "sleep", mock_sleep)
+
+    payload = _valid_extraction_payload()
+    mock_client = MagicMock()
+    mock_client.interactions.create.side_effect = [
+        transient_exc,
+        SimpleNamespace(output_text=json.dumps(payload)),
+    ]
+
+    result = extract_news("Central bank held rates at 4.50%.", client=mock_client)
+
+    assert isinstance(result, EconomicNewsExtraction)
+    assert result.headline == payload["headline"]
+    assert mock_client.interactions.create.call_count == 2
+    assert mock_sleep.call_count == 1
+
+
+def test_extract_news_exhausts_retries_and_reraises_original_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_sleep = MagicMock()
+    monkeypatch.setattr(extractor._create_interaction.retry, "sleep", mock_sleep)
+
+    rate_limit_error = genai_errors.ClientError(
+        429, {"error": {"message": "Quota exceeded"}}
+    )
+    mock_client = MagicMock()
+    mock_client.interactions.create.side_effect = rate_limit_error
+
+    with pytest.raises(genai_errors.ClientError) as exc_info:
+        extract_news("Central bank held rates at 4.50%.", client=mock_client)
+
+    assert exc_info.value is rate_limit_error
+    assert mock_client.interactions.create.call_count == DEFAULT_MAX_RETRIES
+    assert mock_sleep.call_count == DEFAULT_MAX_RETRIES - 1
+
+
+@pytest.mark.parametrize(
+    "non_retryable_exc",
+    [
+        ValueError("bad input"),
+        genai_errors.ClientError(400, {"error": {"message": "Bad Request"}}),
+        genai_errors.ClientError(401, {"error": {"message": "Unauthorized"}}),
+        genai_errors.ClientError(403, {"error": {"message": "Forbidden"}}),
+    ],
+)
+def test_extract_news_does_not_retry_non_retryable_errors(
+    non_retryable_exc: Exception,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_sleep = MagicMock()
+    monkeypatch.setattr(extractor._create_interaction.retry, "sleep", mock_sleep)
+
+    mock_client = MagicMock()
+    mock_client.interactions.create.side_effect = non_retryable_exc
+
+    with pytest.raises(type(non_retryable_exc)) as exc_info:
+        extract_news("Central bank held rates at 4.50%.", client=mock_client)
+
+    assert exc_info.value is non_retryable_exc
+    assert mock_client.interactions.create.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+def test_extract_news_does_not_retry_validation_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_sleep = MagicMock()
+    monkeypatch.setattr(extractor._create_interaction.retry, "sleep", mock_sleep)
+
+    mock_client = MagicMock()
+    mock_client.interactions.create.return_value = SimpleNamespace(
+        output_text='{"headline": "Missing required fields"}'
+    )
+
+    with pytest.raises(ValidationError):
+        extract_news("Central bank held rates at 4.50%.", client=mock_client)
+
+    assert mock_client.interactions.create.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+def test_generate_text_retries_transient_error_and_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_sleep = MagicMock()
+    monkeypatch.setattr(extractor._create_interaction.retry, "sleep", mock_sleep)
+
+    mock_client = MagicMock()
+    mock_client.interactions.create.side_effect = [
+        genai_errors.ServerError(503, {"error": {"message": "Service Unavailable"}}),
+        SimpleNamespace(output_text="Recovered response"),
+    ]
+
+    result = generate_text("Summarize GDP growth.", client=mock_client)
+
+    assert result == "Recovered response"
+    assert mock_client.interactions.create.call_count == 2
+    assert mock_sleep.call_count == 1

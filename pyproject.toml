@@ -1,0 +1,15 @@
+[project]
+name = "macropulse"
+version = "0.1.0"
+description = "CLI tool that extracts structured economic news records from plain-text files using the Gemini API."
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

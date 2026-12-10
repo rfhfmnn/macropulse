@@ -18,6 +18,8 @@ on:
 jobs:
   daily-digest:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -49,3 +51,48 @@ jobs:
           name: macropulse-daily-output
           path: output/
           retention-days: 14
+
+      - name: Archive daily JSONL and summary to data-history branch
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(mktemp -d)"
+          FOUND=0
+          for day_dir in output/20*; do
+            [ -d "$day_dir" ] || continue
+            DAY="$(basename "$day_dir")"
+            mkdir -p "$STAGE_DIR/$DAY"
+            for fname in resultados.jsonl resumen.md; do
+              if [ -f "$day_dir/$fname" ]; then
+                cp "$day_dir/$fname" "$STAGE_DIR/$DAY/$fname"
+                FOUND=1
+              fi
+            done
+          done
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "No daily JSONL or summary files found to archive."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin data-history >/dev/null 2>&1; then
+            git fetch origin data-history
+            git checkout -B data-history origin/data-history
+          else
+            git checkout --orphan data-history
+            git rm -rf --ignore-unmatch .
+          fi
+
+          mkdir -p history
+          cp -r "$STAGE_DIR"/. history/
+          git add history/
+
+          if git diff --cached --quiet; then
+            echo "No changes to archive on data-history."
+            exit 0
+          fi
+
+          git commit -m "Archive daily digest ($(date -u +%Y-%m-%d))"
+          git push origin data-history

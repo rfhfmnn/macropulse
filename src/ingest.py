@@ -1,12 +1,16 @@
 """RSS news feed discovery and daily entry parsing for Córdoba economic news."""
 
+import argparse
 from calendar import timegm
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 from difflib import SequenceMatcher
 from html import unescape
 import logging
+from pathlib import Path
 import re
+import sys
 import time
 from typing import Any, Literal
 import unicodedata
@@ -27,9 +31,12 @@ DEFAULT_USER_AGENT: str = (
     "MacroPulseBot/0.1 (+https://github.com/rfhfmnn/macropulse; polite RSS reader)"
 )
 DEFAULT_FETCH_TIMEOUT_SECONDS: float = 15.0
+DEFAULT_INGEST_OUTPUT_DIR: Path = Path("data")
+DEFAULT_INGEST_HOURS: int = 24
 DEFAULT_MAX_ARTICLES: int = 10
 DEFAULT_REQUEST_DELAY_SECONDS: float = 1.5
 DEFAULT_MIN_FULL_TEXT_CHARS: int = 250
+HEADER_DELIMITER: str = "---"
 
 AccessStatus = Literal["full", "summary_only"]
 
@@ -652,3 +659,243 @@ def fetch_articles(
             active_client.close()
 
     return articles
+
+
+@dataclass(frozen=True)
+class IngestSummary:
+    """Aggregated counts returned by a daily RSS ingestion run."""
+
+    discovered: int
+    recent: int
+    deduplicated: int
+    fetched: int
+    written: int
+    skipped: int
+    full_text: int
+    summary_only: int
+
+
+def slugify_title(title: str, *, max_length: int = 60) -> str:
+    """Convert an article headline into a lowercase ASCII filesystem-safe slug."""
+    decomposed = unicodedata.normalize("NFKD", title.lower())
+    ascii_text = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    slug = re.sub(r"[^a-z0-9]+", "_", ascii_text).strip("_")
+    if max_length > 0 and len(slug) > max_length:
+        slug = slug[:max_length].rstrip("_")
+    return slug or "article"
+
+
+def format_article_txt(article: IngestedArticle) -> str:
+    """Format an ``IngestedArticle`` with a structured metadata header and body."""
+    item = article.item
+    date_str = item.published_at.date().isoformat() if item.published_at else "unknown"
+
+    header_lines: list[str] = [
+        f"Source: {item.source}",
+        f"Date: {date_str}",
+        f"URL: {item.url}",
+        f"Access: {article.access}",
+    ]
+    if article.fallback_reason:
+        header_lines.append(f"Fallback-Reason: {article.fallback_reason}")
+    if item.related_urls:
+        header_lines.append(f"Related-URLs: {', '.join(item.related_urls)}")
+
+    body_lines: list[str] = [HEADER_DELIMITER, item.title, "", article.content]
+    return "\n".join(header_lines + body_lines) + "\n"
+
+
+def save_ingested_articles(
+    articles: list[IngestedArticle],
+    output_dir: Path = DEFAULT_INGEST_OUTPUT_DIR,
+    *,
+    reference_date: date | None = None,
+) -> tuple[list[Path], list[Path]]:
+    """Save ingested articles as ``YYYY-MM-DD_<slug>.txt`` files, skipping existing ones."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fallback_date = reference_date if reference_date is not None else datetime.now(UTC).date()
+
+    written: list[Path] = []
+    skipped: list[Path] = []
+
+    for article in articles:
+        article_date = (
+            article.item.published_at.date()
+            if article.item.published_at is not None
+            else fallback_date
+        )
+        filename = f"{article_date.isoformat()}_{slugify_title(article.item.title)}.txt"
+        target_path = output_dir / filename
+
+        if target_path.exists():
+            skipped.append(target_path)
+            continue
+
+        target_path.write_text(format_article_txt(article), encoding="utf-8")
+        written.append(target_path)
+
+    return written, skipped
+
+
+def run_ingest(
+    *,
+    output_dir: Path = DEFAULT_INGEST_OUTPUT_DIR,
+    query: str = DEFAULT_RSS_QUERY,
+    extra_feeds: list[str] | None = None,
+    hours: int = DEFAULT_INGEST_HOURS,
+    max_articles: int = DEFAULT_MAX_ARTICLES,
+    delay_seconds: float = DEFAULT_REQUEST_DELAY_SECONDS,
+    similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
+    now: datetime | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    client: httpx.Client | None = None,
+) -> IngestSummary:
+    """Run the full daily RSS ingestion pipeline from feed discovery to ``.txt`` files."""
+    if hours <= 0:
+        raise ValueError("hours must be a positive integer.")
+    if max_articles <= 0:
+        raise ValueError("max_articles must be a positive integer.")
+    if delay_seconds < 0:
+        raise ValueError("delay_seconds must be non-negative.")
+
+    feed_urls = get_default_rss_urls(query=query, extra_feeds=extra_feeds)
+    discovered_items = fetch_rss_feeds(feed_urls, client=client)
+    recent_items = filter_recent_items(discovered_items, hours=hours, now=now)
+    deduped_items = deduplicate_items(
+        recent_items,
+        similarity_threshold=similarity_threshold,
+    )
+    articles = fetch_articles(
+        deduped_items,
+        max_articles=max_articles,
+        delay_seconds=delay_seconds,
+        sleep_fn=sleep_fn,
+        client=client,
+    )
+    ref_date = now.astimezone(UTC).date() if now is not None and now.tzinfo is not None else (
+        now.date() if now is not None else datetime.now(UTC).date()
+    )
+    written_paths, skipped_paths = save_ingested_articles(
+        articles,
+        output_dir=output_dir,
+        reference_date=ref_date,
+    )
+
+    full_count = sum(1 for a in articles if a.access == "full")
+    summary_only_count = sum(1 for a in articles if a.access == "summary_only")
+
+    return IngestSummary(
+        discovered=len(discovered_items),
+        recent=len(recent_items),
+        deduplicated=len(deduped_items),
+        fetched=len(articles),
+        written=len(written_paths),
+        skipped=len(skipped_paths),
+        full_text=full_count,
+        summary_only=summary_only_count,
+    )
+
+
+def format_ingest_summary(summary: IngestSummary) -> str:
+    """Format a concise human-readable summary of an ingestion run."""
+    return "\n".join(
+        [
+            "=== MacroPulse Ingestion Summary ===",
+            f"RSS entries discovered : {summary.discovered}",
+            f"Recent entries kept    : {summary.recent}",
+            f"After deduplication    : {summary.deduplicated}",
+            f"Articles fetched       : {summary.fetched}",
+            f"  Full text            : {summary.full_text}",
+            f"  Summary only         : {summary.summary_only}",
+            f"Files written          : {summary.written}",
+            f"Files skipped (exists) : {summary.skipped}",
+        ]
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI flags for the daily RSS news ingestion entrypoint."""
+    parser = argparse.ArgumentParser(
+        prog="macropulse-ingest",
+        description="Fetch and deduplicate daily Córdoba economic news from RSS into data/*.txt.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_INGEST_OUTPUT_DIR,
+        help=f"Directory to write ingested .txt files (default: {DEFAULT_INGEST_OUTPUT_DIR}).",
+    )
+    parser.add_argument(
+        "--max-articles",
+        type=int,
+        default=DEFAULT_MAX_ARTICLES,
+        help=f"Maximum number of deduplicated articles to fetch (default: {DEFAULT_MAX_ARTICLES}).",
+    )
+    parser.add_argument(
+        "--hours",
+        type=int,
+        default=DEFAULT_INGEST_HOURS,
+        help=f"Lookback window in hours for recent articles (default: {DEFAULT_INGEST_HOURS}).",
+    )
+    parser.add_argument(
+        "--query",
+        type=str,
+        default=DEFAULT_RSS_QUERY,
+        help=f"Google News RSS search query (default: {DEFAULT_RSS_QUERY!r}).",
+    )
+    parser.add_argument(
+        "--extra-feed",
+        action="append",
+        default=[],
+        help="Additional RSS feed URL to include (can be specified multiple times).",
+    )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=DEFAULT_REQUEST_DELAY_SECONDS,
+        help=(
+            "Polite delay in seconds between article requests "
+            f"(default: {DEFAULT_REQUEST_DELAY_SECONDS})."
+        ),
+    )
+    return parser.parse_args(argv)
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    client: httpx.Client | None = None,
+    now: datetime | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> int:
+    """Run the MacroPulse RSS ingestion CLI and return a process exit code."""
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(levelname)s [%(name)s] %(message)s",
+        stream=sys.stderr,
+    )
+    args = parse_args(argv)
+
+    try:
+        summary = run_ingest(
+            output_dir=args.output_dir,
+            query=args.query,
+            extra_feeds=args.extra_feed,
+            hours=args.hours,
+            max_articles=args.max_articles,
+            delay_seconds=args.delay,
+            now=now,
+            sleep_fn=sleep_fn,
+            client=client,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(format_ingest_summary(summary))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

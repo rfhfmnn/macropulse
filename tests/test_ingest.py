@@ -1,6 +1,9 @@
 """Offline unit tests for RSS news ingestion in src/ingest.py."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+import subprocess
+import sys
 from unittest.mock import MagicMock
 
 import httpx
@@ -9,8 +12,12 @@ from pydantic import ValidationError
 
 from src import ingest as ingest_module
 from src.ingest import (
+    DEFAULT_INGEST_HOURS,
+    DEFAULT_INGEST_OUTPUT_DIR,
+    DEFAULT_MAX_ARTICLES,
     DEFAULT_RSS_QUERY,
     IngestedArticle,
+    IngestSummary,
     NewsItem,
     build_google_news_rss_url,
     deduplicate_items,
@@ -18,11 +25,16 @@ from src.ingest import (
     fetch_articles,
     fetch_rss_feeds,
     filter_recent_items,
+    format_article_txt,
     get_default_rss_urls,
     headline_similarity,
     is_allowed_by_robots,
+    main,
     normalize_url,
+    parse_args,
     parse_rss_feed,
+    save_ingested_articles,
+    slugify_title,
 )
 
 SAMPLE_RSS_XML = """<?xml version="1.0" encoding="UTF-8"?>
@@ -528,3 +540,224 @@ def test_fetch_articles_validates_arguments() -> None:
         fetch_articles([], max_articles=0)
     with pytest.raises(ValueError, match="delay_seconds"):
         fetch_articles([], delay_seconds=-0.5)
+
+
+# ---------------------------------------------------------------------------
+# .txt writer & ingestion CLI (#15)
+# ---------------------------------------------------------------------------
+
+
+def test_slugify_title_strips_accents_punctuation_and_truncates() -> None:
+    assert slugify_title("¡Inflación en Córdoba: subió 2,8%!") == "inflacion_en_cordoba_subio_2_8"
+    assert slugify_title("   !!!   ") == "article"
+    long_slug = slugify_title("a " * 50, max_length=20)
+    assert len(long_slug) <= 20
+    assert not long_slug.endswith("_")
+
+
+def test_format_article_txt_includes_structured_header_and_optional_fields() -> None:
+    item = NewsItem(
+        title="La inflación en Córdoba subió 2,8%",
+        source="La Voz del Interior",
+        published_at=datetime(2026, 12, 10, 12, 0, tzinfo=UTC),
+        summary="Copete público.",
+        url="https://lavoz.example.com/inflacion",
+        related_urls=["https://cadena3.example.com/inflacion"],
+    )
+    article = IngestedArticle(
+        item=item,
+        content="Copete público.",
+        access="summary_only",
+        fallback_reason="http_403_restricted",
+    )
+
+    text = format_article_txt(article)
+
+    assert "Source: La Voz del Interior\n" in text
+    assert "Date: 2026-12-10\n" in text
+    assert "URL: https://lavoz.example.com/inflacion\n" in text
+    assert "Access: summary_only\n" in text
+    assert "Fallback-Reason: http_403_restricted\n" in text
+    assert "Related-URLs: https://cadena3.example.com/inflacion\n" in text
+    assert "\n---\nLa inflación en Córdoba subió 2,8%\n\nCopete público.\n" in text
+
+
+def test_save_ingested_articles_writes_files_and_skips_existing(
+    tmp_path: Path,
+) -> None:
+    item = NewsItem(
+        title="Inflación en Córdoba 2,8%",
+        source="Medio Local",
+        published_at=datetime(2026, 12, 10, 10, 0, tzinfo=UTC),
+        summary="Resumen.",
+        url="https://example.com/nota",
+    )
+    article = IngestedArticle(item=item, content="Texto completo.", access="full")
+
+    out_dir = tmp_path / "data_out"
+    written1, skipped1 = save_ingested_articles([article], output_dir=out_dir)
+    written2, skipped2 = save_ingested_articles([article], output_dir=out_dir)
+
+    assert len(written1) == 1
+    assert skipped1 == []
+    assert written1[0].name == "2026-12-10_inflacion_en_cordoba_2_8.txt"
+    assert written1[0].exists()
+    assert written2 == []
+    assert skipped2 == written1
+
+    # Undated item falls back to reference_date.
+    undated = IngestedArticle(
+        item=NewsItem(title="Nota sin fecha", url="https://example.com/u"),
+        content="Contenido.",
+        access="full",
+    )
+    written3, _ = save_ingested_articles(
+        [undated],
+        output_dir=out_dir,
+        reference_date=date(2026, 12, 11),
+    )
+    assert written3[0].name == "2026-12-11_nota_sin_fecha.txt"
+
+
+def test_parse_args_defaults_and_overrides() -> None:
+    defaults = parse_args([])
+    assert defaults.output_dir == DEFAULT_INGEST_OUTPUT_DIR
+    assert defaults.max_articles == DEFAULT_MAX_ARTICLES
+    assert defaults.hours == DEFAULT_INGEST_HOURS
+    assert defaults.query == DEFAULT_RSS_QUERY
+    assert defaults.extra_feed == []
+
+    custom = parse_args(
+        [
+            "-o",
+            "custom_data",
+            "--max-articles",
+            "5",
+            "--hours",
+            "12",
+            "--query",
+            "dólar Córdoba",
+            "--extra-feed",
+            "https://f1.example.com/rss",
+            "--extra-feed",
+            "https://f2.example.com/rss",
+            "--delay",
+            "0.5",
+        ]
+    )
+    assert custom.output_dir == Path("custom_data")
+    assert custom.max_articles == 5
+    assert custom.hours == 12
+    assert custom.query == "dólar Córdoba"
+    assert custom.extra_feed == [
+        "https://f1.example.com/rss",
+        "https://f2.example.com/rss",
+    ]
+    assert custom.delay == 0.5
+
+
+def test_python_m_src_ingest_help_exits_zero() -> None:
+    completed = subprocess.run(
+        [sys.executable, "-m", "src.ingest", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0
+    assert "--output-dir" in completed.stdout
+    assert "--max-articles" in completed.stdout
+    assert "--hours" in completed.stdout
+    assert "--query" in completed.stdout
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        ["--max-articles", "0"],
+        ["--hours", "-1"],
+        ["--delay", "-0.5"],
+        ["--query", "   "],
+    ],
+)
+def test_main_rejects_invalid_cli_arguments_without_network(
+    bad_args: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mock_client = MagicMock(spec=httpx.Client)
+
+    code = main(bad_args, client=mock_client)
+
+    assert code != 0
+    mock_client.get.assert_not_called()
+    assert "Error:" in capsys.readouterr().err
+
+
+def test_main_end_to_end_ingests_deduplicates_and_writes_txt_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Economía Córdoba</title>
+      <item>
+        <title>La inflación en Córdoba subió 2,8% en noviembre</title>
+        <link>https://open.example.com/inflacion</link>
+        <pubDate>Thu, 10 Dec 2026 12:00:00 GMT</pubDate>
+        <description>Resumen público inflación.</description>
+        <source url="https://open.example.com">Cadena 3</source>
+      </item>
+      <item>
+        <title>Exportaciones de Córdoba crecieron 10% en el trimestre</title>
+        <link>https://paywall.example.com/expo</link>
+        <pubDate>Thu, 10 Dec 2026 11:00:00 GMT</pubDate>
+        <description>Resumen público exportaciones.</description>
+        <source url="https://paywall.example.com">La Voz</source>
+      </item>
+    </channel></rss>
+    """
+    full_body = "Texto completo del artículo económico de Córdoba. " * 10
+
+    def fake_get(url: str, **_kwargs: object) -> MagicMock:
+        if "news.google.com" in url:
+            return _make_response(200, rss_xml)
+        if url.endswith("/robots.txt"):
+            return _make_response(404)
+        if "open.example.com" in url:
+            return _make_response(200, f"<html><body><p>{full_body}</p></body></html>")
+        if "paywall.example.com" in url:
+            return _make_response(403, "Subscribers only")
+        return _make_response(404)
+
+    mock_client = MagicMock(spec=httpx.Client)
+    mock_client.get.side_effect = fake_get
+    monkeypatch.setattr(
+        ingest_module.trafilatura,
+        "extract",
+        lambda html: full_body if "Texto completo" in html else None,
+    )
+
+    out_dir = tmp_path / "ingested"
+    now = datetime(2026, 12, 10, 15, 0, tzinfo=UTC)
+
+    code = main(
+        ["--output-dir", str(out_dir), "--delay", "0"],
+        client=mock_client,
+        now=now,
+        sleep_fn=lambda _: None,
+    )
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "=== MacroPulse Ingestion Summary ===" in out
+    assert "RSS entries discovered : 2" in out
+    assert "Full text            : 1" in out
+    assert "Summary only         : 1" in out
+    assert "Files written          : 2" in out
+    assert isinstance(IngestSummary(0, 0, 0, 0, 0, 0, 0, 0), IngestSummary)
+
+    saved_files = sorted(out_dir.glob("*.txt"))
+    assert len(saved_files) == 2
+    contents = [p.read_text(encoding="utf-8") for p in saved_files]
+    assert any("Access: full" in c and "URL: https://open.example.com/inflacion" in c for c in contents)
+    assert any("Access: summary_only" in c and "URL: https://paywall.example.com/expo" in c for c in contents)

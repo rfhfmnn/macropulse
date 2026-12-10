@@ -21,6 +21,7 @@ from src.extractor import (
     extract_news,
     extract_news_with_usage,
     generate_text,
+    get_default_model,
     is_retryable_error,
 )
 from src.prompts import SYSTEM_PROMPT, build_extraction_prompt
@@ -29,6 +30,27 @@ from src.schemas import EconomicIndicator, EconomicNewsExtraction, UsageMetrics
 
 def test_default_model_is_gemini_3_8_flash() -> None:
     assert DEFAULT_MODEL == "gemini-3.8-flash"
+
+
+def test_get_default_model_reads_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_MODEL", "  gemini-3.5-flash-lite  ")
+    monkeypatch.setattr(extractor, "load_dotenv", MagicMock(return_value=False))
+
+    assert get_default_model() == "gemini-3.5-flash-lite"
+
+
+@pytest.mark.parametrize("bad_value", [None, "", "   "])
+def test_get_default_model_falls_back_when_unset_or_blank(
+    bad_value: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if bad_value is None:
+        monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    else:
+        monkeypatch.setenv("GEMINI_MODEL", bad_value)
+    monkeypatch.setattr(extractor, "load_dotenv", MagicMock(return_value=False))
+
+    assert get_default_model() == DEFAULT_MODEL
 
 
 def test_create_client_reads_api_key_from_environment(
@@ -750,3 +772,21 @@ def test_extract_news_with_usage_falls_back_to_zero_when_usage_missing() -> None
 
     assert extraction.headline == payload["headline"]
     assert usage == UsageMetrics()
+
+
+def test_retry_logs_warning_before_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mock_client = MagicMock()
+    mock_client.interactions.create.side_effect = [
+        _StatusCodeError(503, "Service Unavailable"),
+        SimpleNamespace(output_text="Recovered"),
+    ]
+    monkeypatch.setattr(extractor._create_interaction.retry, "sleep", lambda _: None)
+
+    with caplog.at_level("WARNING", logger="src.extractor"):
+        result = generate_text("Ping", client=mock_client)
+
+    assert result == "Recovered"
+    assert any("Retryable Gemini API error" in rec.message for rec in caplog.records)

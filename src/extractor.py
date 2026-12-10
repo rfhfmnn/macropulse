@@ -1,18 +1,28 @@
 """Gemini API client initialization, text generation, and structured extraction."""
 
+import logging
 import os
 from typing import Any
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import _interactions
-from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
+from tenacity import (
+    RetryCallState,
+    retry,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from src.prompts import SYSTEM_PROMPT, build_extraction_prompt
 from src.schemas import EconomicNewsExtraction, UsageMetrics
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_MODEL: str = "gemini-3.8-flash"
 API_KEY_ENV_VAR: str = "GEMINI_API_KEY"
+MODEL_ENV_VAR: str = "GEMINI_MODEL"
 DEFAULT_MAX_RETRIES: int = 3
 DEFAULT_RETRY_MIN_WAIT_SECONDS: float = 1.0
 DEFAULT_RETRY_MAX_WAIT_SECONDS: float = 10.0
@@ -55,6 +65,19 @@ def is_retryable_error(exc: BaseException) -> bool:
     return False
 
 
+def _log_retry(retry_state: RetryCallState) -> None:
+    """Log retryable Gemini API failures before sleeping for backoff."""
+    exc = retry_state.outcome.exception() if retry_state.outcome else None
+    sleep_seconds = retry_state.next_action.sleep if retry_state.next_action else 0.0
+    logger.warning(
+        "Retryable Gemini API error (%s); retrying in %.1fs (attempt %d/%d)...",
+        exc,
+        sleep_seconds,
+        retry_state.attempt_number,
+        DEFAULT_MAX_RETRIES,
+    )
+
+
 @retry(
     retry=retry_if_exception(is_retryable_error),
     stop=stop_after_attempt(DEFAULT_MAX_RETRIES),
@@ -63,11 +86,24 @@ def is_retryable_error(exc: BaseException) -> bool:
         min=DEFAULT_RETRY_MIN_WAIT_SECONDS,
         max=DEFAULT_RETRY_MAX_WAIT_SECONDS,
     ),
+    before_sleep=_log_retry,
     reraise=True,
 )
 def _create_interaction(client: genai.Client, **kwargs: Any) -> Any:
     """Call ``client.interactions.create`` with exponential backoff retries."""
     return client.interactions.create(**kwargs)
+
+
+def get_default_model() -> str:
+    """Return the Gemini model configured in ``GEMINI_MODEL`` or ``DEFAULT_MODEL``.
+
+    Loads a local ``.env`` file (without overriding already-set environment
+    variables). Falls back to ``DEFAULT_MODEL`` if ``GEMINI_MODEL`` is unset
+    or blank.
+    """
+    load_dotenv()
+    configured = os.getenv(MODEL_ENV_VAR, "").strip()
+    return configured or DEFAULT_MODEL
 
 
 def create_client(api_key: str | None = None) -> genai.Client:

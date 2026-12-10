@@ -275,3 +275,69 @@ def test_python_m_src_main_help_exits_zero() -> None:
     assert completed.returncode == 0
     assert "--input-dir" in completed.stdout
     assert "--output-file" in completed.stdout
+
+
+def test_main_uses_gemini_model_from_env_and_allows_cli_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    input_dir = tmp_path / "data"
+    input_dir.mkdir()
+    (input_dir / "01_ok.txt").write_text("Inflation eased to 2.7%.", encoding="utf-8")
+    output_file = tmp_path / "output" / "resultados.jsonl"
+
+    seen_models: list[str] = []
+
+    def fake_extract(
+        raw_text: str,
+        client: object = None,
+        model: str = "",
+    ) -> tuple[EconomicNewsExtraction, UsageMetrics]:
+        seen_models.append(model)
+        return _sample_extraction("Inflation"), UsageMetrics()
+
+    monkeypatch.setattr(main_module, "create_client", MagicMock(return_value=MagicMock()))
+    monkeypatch.setattr(main_module, "extract_news_with_usage", fake_extract)
+    monkeypatch.setattr(main_module, "get_default_model", lambda: "gemini-3.5-flash-lite")
+
+    assert main(["--input-dir", str(input_dir), "--output-file", str(output_file)]) == 0
+    assert main(
+        [
+            "--input-dir",
+            str(input_dir),
+            "--output-file",
+            str(output_file),
+            "--model",
+            "gemini-3.8-flash",
+        ]
+    ) == 0
+
+    assert seen_models == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+
+
+def test_process_directory_prints_live_progress_per_file(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    input_dir = tmp_path / "data"
+    input_dir.mkdir()
+    (input_dir / "01_a.txt").write_text("CPI rose 3.1%.", encoding="utf-8")
+    (input_dir / "02_b.txt").write_text("GDP grew 2.0%.", encoding="utf-8")
+    output_file = tmp_path / "output" / "resultados.jsonl"
+
+    def fake_extractor(raw_text: str) -> tuple[EconomicNewsExtraction, UsageMetrics]:
+        return _sample_extraction("Headline"), UsageMetrics(total_tokens=123)
+
+    process_directory(
+        input_dir=input_dir,
+        output_file=output_file,
+        extractor_fn=fake_extractor,
+        model="gemini-3.5-flash-lite",
+    )
+
+    out = capsys.readouterr().out
+    assert "[1/2] Processing 01_a.txt (gemini-3.5-flash-lite)..." in out
+    assert "[1/2] Done 01_a.txt in " in out
+    assert "(123 tokens)" in out
+    assert "[2/2] Processing 02_b.txt (gemini-3.5-flash-lite)..." in out
+    assert "[2/2] Done 02_b.txt in " in out

@@ -3,8 +3,10 @@
 import argparse
 from collections.abc import Callable
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 import sys
+import time
 
 from google import genai
 
@@ -13,6 +15,7 @@ from src.extractor import (
     aggregate_usage_metrics,
     create_client,
     extract_news_with_usage,
+    get_default_model,
 )
 from src.schemas import EconomicNewsExtraction, ExtractionResult, UsageMetrics
 
@@ -87,12 +90,18 @@ def process_directory(
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
+    total_files = len(txt_files)
     succeeded = 0
     failed = 0
     usage_records: list[UsageMetrics] = []
 
     with output_file.open("w", encoding="utf-8") as handle:
-        for file_path in txt_files:
+        for index, file_path in enumerate(txt_files, start=1):
+            print(
+                f"[{index}/{total_files}] Processing {file_path.name} ({model})...",
+                flush=True,
+            )
+            start_time = time.perf_counter()
             try:
                 raw_text = file_path.read_text(encoding="utf-8")
                 if not raw_text.strip():
@@ -105,13 +114,23 @@ def process_directory(
                     usage=usage,
                 )
                 handle.write(record.model_dump_json() + "\n")
+                handle.flush()
                 usage_records.append(usage)
                 succeeded += 1
+                elapsed = time.perf_counter() - start_time
+                print(
+                    f"[{index}/{total_files}] Done {file_path.name} in {elapsed:.2f}s "
+                    f"({usage.total_tokens} tokens)",
+                    flush=True,
+                )
             except Exception as exc:
                 failed += 1
+                elapsed = time.perf_counter() - start_time
                 print(
-                    f"Error processing {file_path.name}: {exc}",
+                    f"[{index}/{total_files}] Error processing {file_path.name} "
+                    f"(after {elapsed:.2f}s): {exc}",
                     file=sys.stderr,
+                    flush=True,
                 )
 
     return BatchSummary(
@@ -162,21 +181,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "-m",
         "--model",
         type=str,
-        default=DEFAULT_MODEL,
-        help=f"Gemini model identifier (default: {DEFAULT_MODEL}).",
+        default=None,
+        help=(
+            "Gemini model identifier "
+            f"(default: GEMINI_MODEL env var or {DEFAULT_MODEL})."
+        ),
     )
     return parser.parse_args(argv)
 
 
+def _configure_logging() -> None:
+    """Configure stderr logging so retry and HTTP status messages are visible."""
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(levelname)s [%(name)s] %(message)s",
+        stream=sys.stderr,
+    )
+    logging.getLogger("src.extractor").setLevel(logging.INFO)
+    logging.getLogger("httpx2").setLevel(logging.INFO)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the MacroPulse batch extraction CLI and return a process exit code."""
+    _configure_logging()
     args = parse_args(argv)
+    resolved_model = args.model if args.model is not None else get_default_model()
 
     try:
         summary = process_directory(
             input_dir=args.input_dir,
             output_file=args.output_file,
-            model=args.model,
+            model=resolved_model,
         )
     except FileNotFoundError as exc:
         print(f"Error: {exc}", file=sys.stderr)

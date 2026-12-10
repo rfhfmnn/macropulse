@@ -1,18 +1,22 @@
 """RSS news feed discovery and daily entry parsing for Córdoba economic news."""
 
 from calendar import timegm
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from difflib import SequenceMatcher
 from html import unescape
 import logging
 import re
-from typing import Any
+import time
+from typing import Any, Literal
 import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.robotparser import RobotFileParser
 
 import feedparser
 import httpx
 from pydantic import BaseModel, Field, field_validator
+import trafilatura
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +27,11 @@ DEFAULT_USER_AGENT: str = (
     "MacroPulseBot/0.1 (+https://github.com/rfhfmnn/macropulse; polite RSS reader)"
 )
 DEFAULT_FETCH_TIMEOUT_SECONDS: float = 15.0
+DEFAULT_MAX_ARTICLES: int = 10
+DEFAULT_REQUEST_DELAY_SECONDS: float = 1.5
+DEFAULT_MIN_FULL_TEXT_CHARS: int = 250
+
+AccessStatus = Literal["full", "summary_only"]
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -421,3 +430,225 @@ def deduplicate_items(
         results.append(best.model_copy(update={"related_urls": related}))
 
     return results
+
+
+class IngestedArticle(BaseModel):
+    """Downloaded article ready to be saved to disk as a ``.txt`` fixture."""
+
+    item: NewsItem = Field(..., description="Original normalized RSS news item.")
+    content: str = Field(
+        ...,
+        description="Extracted full article body or public RSS summary fallback.",
+    )
+    access: AccessStatus = Field(
+        ...,
+        description="Whether full public article text was extracted or only RSS summary.",
+    )
+    fallback_reason: str | None = Field(
+        default=None,
+        description="Optional reason code explaining why summary_only fallback was used.",
+    )
+
+    @field_validator("content")
+    @classmethod
+    def validate_content(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("content must not be empty or whitespace-only.")
+        return cleaned
+
+
+def _fallback_text(item: NewsItem) -> str:
+    """Build non-empty public fallback text from the RSS item's title and summary."""
+    if item.summary and item.summary.lower() != item.title.lower():
+        return f"{item.title}\n\n{item.summary}"
+    return item.title
+
+
+def is_allowed_by_robots(
+    url: str,
+    *,
+    user_agent: str = DEFAULT_USER_AGENT,
+    client: httpx.Client | None = None,
+    cache: dict[str, RobotFileParser | None] | None = None,
+    timeout: float = DEFAULT_FETCH_TIMEOUT_SECONDS,
+) -> bool:
+    """Check whether ``url`` is allowed by the host's ``robots.txt`` rules.
+
+    Results are cached per ``<scheme>://<netloc>`` in ``cache`` when provided.
+    If ``robots.txt`` is missing (HTTP 404) or unreachable, defaults to ``True``.
+    """
+    parsed = urlparse(url)
+    origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+    parser: RobotFileParser | None
+    if cache is not None and origin in cache:
+        parser = cache[origin]
+    else:
+        robots_url = f"{origin}/robots.txt"
+        owns_client = client is None
+        active_client = (
+            client
+            if client is not None
+            else httpx.Client(
+                headers={"User-Agent": user_agent},
+                follow_redirects=True,
+                timeout=timeout,
+            )
+        )
+        parser = None
+        try:
+            response = active_client.get(
+                robots_url,
+                headers={"User-Agent": user_agent},
+                timeout=timeout,
+            )
+            if response.status_code == 200:
+                rp = RobotFileParser()
+                rp.set_url(robots_url)
+                rp.parse(response.text.splitlines())
+                parser = rp
+        except Exception as exc:
+            logger.debug("Could not load robots.txt for %s: %s", origin, exc)
+        finally:
+            if owns_client:
+                active_client.close()
+
+        if cache is not None:
+            cache[origin] = parser
+
+    if parser is None:
+        return True
+    return parser.can_fetch(user_agent, url)
+
+
+def fetch_article_content(
+    item: NewsItem,
+    *,
+    client: httpx.Client | None = None,
+    robots_cache: dict[str, RobotFileParser | None] | None = None,
+    min_full_text_chars: int = DEFAULT_MIN_FULL_TEXT_CHARS,
+    timeout: float = DEFAULT_FETCH_TIMEOUT_SECONDS,
+) -> IngestedArticle:
+    """Fetch public article text politely, falling back to RSS summary on paywall/errors."""
+    if not is_allowed_by_robots(
+        item.url,
+        user_agent=DEFAULT_USER_AGENT,
+        client=client,
+        cache=robots_cache,
+        timeout=timeout,
+    ):
+        return IngestedArticle(
+            item=item,
+            content=_fallback_text(item),
+            access="summary_only",
+            fallback_reason="disallowed_by_robots",
+        )
+
+    owns_client = client is None
+    active_client = (
+        client
+        if client is not None
+        else httpx.Client(
+            headers={"User-Agent": DEFAULT_USER_AGENT},
+            follow_redirects=True,
+            timeout=timeout,
+        )
+    )
+
+    try:
+        response = active_client.get(
+            item.url,
+            headers={"User-Agent": DEFAULT_USER_AGENT},
+            timeout=timeout,
+        )
+        if response.status_code in (401, 403):
+            return IngestedArticle(
+                item=item,
+                content=_fallback_text(item),
+                access="summary_only",
+                fallback_reason=f"http_{response.status_code}_restricted",
+            )
+        response.raise_for_status()
+        html = response.text
+    except Exception as exc:
+        logger.warning("Falling back to RSS summary for %s: %s", item.url, exc)
+        return IngestedArticle(
+            item=item,
+            content=_fallback_text(item),
+            access="summary_only",
+            fallback_reason="fetch_error",
+        )
+    finally:
+        if owns_client:
+            active_client.close()
+
+    extracted = trafilatura.extract(html)
+    cleaned_body = extracted.strip() if extracted else ""
+    if len(cleaned_body) < min_full_text_chars:
+        return IngestedArticle(
+            item=item,
+            content=_fallback_text(item),
+            access="summary_only",
+            fallback_reason="short_or_paywalled_content",
+        )
+
+    return IngestedArticle(
+        item=item,
+        content=cleaned_body,
+        access="full",
+        fallback_reason=None,
+    )
+
+
+def fetch_articles(
+    items: list[NewsItem],
+    *,
+    max_articles: int = DEFAULT_MAX_ARTICLES,
+    delay_seconds: float = DEFAULT_REQUEST_DELAY_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    client: httpx.Client | None = None,
+    min_full_text_chars: int = DEFAULT_MIN_FULL_TEXT_CHARS,
+    timeout: float = DEFAULT_FETCH_TIMEOUT_SECONDS,
+) -> list[IngestedArticle]:
+    """Fetch up to ``max_articles`` articles politely with inter-request delays."""
+    if max_articles <= 0:
+        raise ValueError("max_articles must be a positive integer.")
+    if delay_seconds < 0:
+        raise ValueError("delay_seconds must be non-negative.")
+
+    selected = items[:max_articles]
+    if not selected:
+        return []
+
+    owns_client = client is None
+    active_client = (
+        client
+        if client is not None
+        else httpx.Client(
+            headers={"User-Agent": DEFAULT_USER_AGENT},
+            follow_redirects=True,
+            timeout=timeout,
+        )
+    )
+    robots_cache: dict[str, RobotFileParser | None] = {}
+    articles: list[IngestedArticle] = []
+
+    try:
+        for index, item in enumerate(selected):
+            if index > 0 and delay_seconds > 0:
+                sleep_fn(delay_seconds)
+            articles.append(
+                fetch_article_content(
+                    item,
+                    client=active_client,
+                    robots_cache=robots_cache,
+                    min_full_text_chars=min_full_text_chars,
+                    timeout=timeout,
+                )
+            )
+    finally:
+        if owns_client:
+            active_client.close()
+
+    return articles

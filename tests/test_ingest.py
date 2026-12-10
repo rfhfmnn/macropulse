@@ -7,15 +7,20 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+from src import ingest as ingest_module
 from src.ingest import (
     DEFAULT_RSS_QUERY,
+    IngestedArticle,
     NewsItem,
     build_google_news_rss_url,
     deduplicate_items,
+    fetch_article_content,
+    fetch_articles,
     fetch_rss_feeds,
     filter_recent_items,
     get_default_rss_urls,
     headline_similarity,
+    is_allowed_by_robots,
     normalize_url,
     parse_rss_feed,
 )
@@ -314,3 +319,212 @@ def test_deduplicate_items_clusters_similar_headlines_and_records_related_urls()
     assert deduped[0].related_urls == ["https://lavoz.example.com/inflacion-nov"]
     assert deduped[1].source == "Infonegocios"
     assert deduped[1].related_urls == []
+
+
+# ---------------------------------------------------------------------------
+# robots.txt, polite article fetching & paywall fallback (#14)
+# ---------------------------------------------------------------------------
+
+
+def _make_response(status_code: int, text: str = "") -> MagicMock:
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.text = text
+    if status_code >= 400:
+        resp.raise_for_status.side_effect = httpx.HTTPStatusError(
+            f"HTTP {status_code}",
+            request=httpx.Request("GET", "https://example.com"),
+            response=httpx.Response(status_code),
+        )
+    else:
+        resp.raise_for_status.return_value = None
+    return resp
+
+
+def test_is_allowed_by_robots_respects_disallow_and_caches_per_origin() -> None:
+    mock_client = MagicMock(spec=httpx.Client)
+    mock_client.get.return_value = _make_response(
+        200,
+        "User-agent: *\nDisallow: /suscriptores/\nAllow: /economia/\n",
+    )
+    cache: dict = {}
+
+    assert is_allowed_by_robots(
+        "https://diario.example.com/economia/nota-1",
+        client=mock_client,
+        cache=cache,
+    ) is True
+    assert is_allowed_by_robots(
+        "https://diario.example.com/suscriptores/nota-2",
+        client=mock_client,
+        cache=cache,
+    ) is False
+    # robots.txt fetched only once for the same origin.
+    assert mock_client.get.call_count == 1
+
+
+def test_is_allowed_by_robots_allows_when_robots_missing_404() -> None:
+    mock_client = MagicMock(spec=httpx.Client)
+    mock_client.get.return_value = _make_response(404, "Not Found")
+
+    assert is_allowed_by_robots(
+        "https://open.example.com/article",
+        client=mock_client,
+        cache={},
+    ) is True
+
+
+def test_fetch_article_content_extracts_full_public_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item = NewsItem(
+        title="Inflación en Córdoba",
+        source="Medio Abierto",
+        summary="Resumen corto.",
+        url="https://open.example.com/economia/inflacion",
+    )
+    long_body = (
+        "El Índice de Precios al Consumidor de la provincia de Córdoba registró "
+        "una variación del 2,8% en noviembre, impulsada principalmente por los "
+        "rubros de alimentos, transporte y servicios regulados según datos oficiales "
+        "publicados por la Dirección General de Estadística y Censos."
+    )
+    mock_client = MagicMock(spec=httpx.Client)
+    mock_client.get.side_effect = [
+        _make_response(404),  # robots.txt
+        _make_response(200, f"<html><body><article><p>{long_body}</p></article></body></html>"),
+    ]
+    monkeypatch.setattr(ingest_module.trafilatura, "extract", lambda _html: long_body)
+
+    article = fetch_article_content(item, client=mock_client, robots_cache={})
+
+    assert isinstance(article, IngestedArticle)
+    assert article.access == "full"
+    assert article.fallback_reason is None
+    assert article.content == long_body
+    assert article.item.url == item.url
+
+
+def test_fetch_article_content_falls_back_when_disallowed_by_robots() -> None:
+    item = NewsItem(
+        title="Nota restringida",
+        source="Diario Cerrado",
+        summary="Resumen público desde RSS.",
+        url="https://closed.example.com/privado/nota",
+    )
+    mock_client = MagicMock(spec=httpx.Client)
+    mock_client.get.return_value = _make_response(200, "User-agent: *\nDisallow: /\n")
+
+    article = fetch_article_content(item, client=mock_client, robots_cache={})
+
+    assert article.access == "summary_only"
+    assert article.fallback_reason == "disallowed_by_robots"
+    assert "Resumen público desde RSS." in article.content
+    # Only robots.txt was requested; article URL was never fetched.
+    assert mock_client.get.call_count == 1
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_fetch_article_content_falls_back_on_paywall_http_status(
+    status_code: int,
+) -> None:
+    item = NewsItem(
+        title="Nota con muro de pago",
+        source="La Voz",
+        summary="Copete público del RSS.",
+        url="https://paywall.example.com/economia/nota",
+    )
+    mock_client = MagicMock(spec=httpx.Client)
+    mock_client.get.side_effect = [
+        _make_response(404),
+        _make_response(status_code, "Subscribers only"),
+    ]
+
+    article = fetch_article_content(item, client=mock_client, robots_cache={})
+
+    assert article.access == "summary_only"
+    assert article.fallback_reason == f"http_{status_code}_restricted"
+    assert "Copete público del RSS." in article.content
+
+
+def test_fetch_article_content_falls_back_when_extracted_text_too_short(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item = NewsItem(
+        title="Nota truncada por paywall",
+        source="Diario Local",
+        summary="Resumen público RSS.",
+        url="https://softwall.example.com/economia/nota",
+    )
+    mock_client = MagicMock(spec=httpx.Client)
+    mock_client.get.side_effect = [
+        _make_response(404),
+        _make_response(200, "<html><body><p>Suscribite para seguir leyendo.</p></body></html>"),
+    ]
+    monkeypatch.setattr(
+        ingest_module.trafilatura,
+        "extract",
+        lambda _html: "Suscribite para seguir leyendo.",
+    )
+
+    article = fetch_article_content(item, client=mock_client, robots_cache={})
+
+    assert article.access == "summary_only"
+    assert article.fallback_reason == "short_or_paywalled_content"
+    assert "Resumen público RSS." in article.content
+
+
+def test_fetch_article_content_falls_back_on_network_timeout() -> None:
+    item = NewsItem(
+        title="Nota con timeout",
+        source="Portal",
+        summary="Resumen disponible.",
+        url="https://slow.example.com/nota",
+    )
+    mock_client = MagicMock(spec=httpx.Client)
+    mock_client.get.side_effect = [
+        _make_response(404),
+        httpx.ReadTimeout("Timed out"),
+    ]
+
+    article = fetch_article_content(item, client=mock_client, robots_cache={})
+
+    assert article.access == "summary_only"
+    assert article.fallback_reason == "fetch_error"
+
+
+def test_fetch_articles_enforces_max_articles_and_polite_delay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    items = [
+        NewsItem(title=f"Nota {i}", summary="Resumen.", url=f"https://example.com/n{i}")
+        for i in range(1, 5)
+    ]
+    mock_client = MagicMock(spec=httpx.Client)
+    mock_client.get.side_effect = [
+        _make_response(404),  # robots.txt (cached for example.com)
+        _make_response(200, "<html>ok1</html>"),
+        _make_response(200, "<html>ok2</html>"),
+    ]
+    monkeypatch.setattr(ingest_module.trafilatura, "extract", lambda _h: "x" * 300)
+
+    sleeps: list[float] = []
+    articles = fetch_articles(
+        items,
+        max_articles=2,
+        delay_seconds=1.5,
+        sleep_fn=sleeps.append,
+        client=mock_client,
+    )
+
+    assert len(articles) == 2
+    assert all(a.access == "full" for a in articles)
+    # Sleep called once between item 1 and item 2 (not before first or after last).
+    assert sleeps == [1.5]
+
+
+def test_fetch_articles_validates_arguments() -> None:
+    with pytest.raises(ValueError, match="max_articles"):
+        fetch_articles([], max_articles=0)
+    with pytest.raises(ValueError, match="delay_seconds"):
+        fetch_articles([], delay_seconds=-0.5)

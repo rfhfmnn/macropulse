@@ -89,8 +89,9 @@ pm (groom issue) ──▶ software-engineer (implement, test, commit) ──▶
    - Never commit `.env`, API keys, virtual environments, or generated files in `output/`.
 
 4. **Step-by-step learning mode**
-   - This is the author's first time using the Gemini API.
-   - Explain what each line of code does clearly before moving on to the next task.
+   - This is the author's first time using the Gemini API, and their primary goal is to **learn**.
+   - Always go **step by step**: after completing a task (or writing a new file/code block), walk through **every line of code** explaining what it does and why it is written that way.
+   - Wait for the author's questions or confirmation before moving on to the next task.
 
 ## Common Commands
 

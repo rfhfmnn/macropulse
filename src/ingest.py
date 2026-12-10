@@ -25,6 +25,10 @@ import trafilatura
 logger = logging.getLogger(__name__)
 
 DEFAULT_RSS_QUERY: str = "economía Córdoba"
+DEFAULT_RSS_QUERIES: tuple[str, ...] = (
+    "macroeconomía OR inflación OR dólar OR BCRA OR PBI Argentina",
+    "economía OR inflación OR recaudación OR empleo OR actividad económica Córdoba Argentina",
+)
 DEFAULT_RSS_LANGUAGE: str = "es-419"
 DEFAULT_RSS_COUNTRY: str = "AR"
 DEFAULT_USER_AGENT: str = (
@@ -58,6 +62,105 @@ _STOPWORDS: frozenset[str] = frozenset(
         "a", "an", "and", "at", "by", "for", "from", "in", "is", "of", "on",
         "or", "the", "to", "with",
     }
+)
+
+# Normalized (lowercase, accent-stripped) macroeconomic signals (Argentina & Córdoba).
+_MACRO_KEYWORDS: tuple[str, ...] = (
+    "inflacion",
+    "ipc",
+    "deflacion",
+    "precios al consumidor",
+    "canasta basica",
+    "dolar",
+    "tipo de cambio",
+    "brecha cambiaria",
+    "cepo",
+    "devaluacion",
+    "bcra",
+    "banco central",
+    "reservas",
+    "tasa de interes",
+    "tasas de interes",
+    "politica monetaria",
+    "emision monetaria",
+    "pbi",
+    "pib",
+    "producto bruto",
+    "actividad economica",
+    "emae",
+    "recesion",
+    "crecimiento economico",
+    "desempleo",
+    "empleo",
+    "salarios",
+    "paritarias",
+    "poder adquisitivo",
+    "masa de ingresos",
+    "recaudacion",
+    "deficit fiscal",
+    "superavit fiscal",
+    "superavit",
+    "presupuesto",
+    "impuestos",
+    "ingresos brutos",
+    "retenciones",
+    "coparticipacion",
+    "deuda publica",
+    "riesgo pais",
+    "fmi",
+    "tarifas",
+    "subsidios",
+    "exportaciones",
+    "importaciones",
+    "balanza comercial",
+    "comercio exterior",
+    "industria",
+    "construccion",
+    "agro",
+    "campo",
+    "economia provincial",
+    "economia argentina",
+    "macroeconomia",
+    "macroeconomico",
+    "macroeconomica",
+    "indec",
+    "consumo masivo",
+    "ventas minoristas",
+    "pymes",
+    "parques industriales",
+    "credito",
+    "inflacionaria",
+    "gdp",
+    "cpi",
+    "interest rate",
+    "central bank",
+    "unemployment",
+    "trade deficit",
+)
+
+# Single-company / promotional / corporate-PR signals to exclude unless strongly macro.
+_CORPORATE_NOISE_PATTERNS: tuple[str, ...] = (
+    "celebra sus",
+    "cumple anos",
+    "aniversario",
+    "lanzamiento de",
+    "lanza su nuevo",
+    "lanza su nueva",
+    "inaugura sucursal",
+    "inauguro sucursal",
+    "abre nueva sucursal",
+    "nuevo ceo",
+    "designo como ceo",
+    "nombramiento",
+    "premio a la",
+    "fue premiada",
+    "campana publicitaria",
+    "patrocina",
+    "sponsor oficial",
+    "descuento exclusivo",
+    "promocion bancaria",
+    "black friday",
+    "cyber monday",
 )
 
 
@@ -157,12 +260,31 @@ def build_google_news_rss_url(
 
 
 def get_default_rss_urls(
-    query: str = DEFAULT_RSS_QUERY,
+    query: str | None = None,
+    *,
+    queries: list[str] | None = None,
     extra_feeds: list[str] | None = None,
 ) -> list[str]:
-    """Return Google News RSS URL plus any non-empty, deduplicated extra feed URLs."""
-    urls: list[str] = [build_google_news_rss_url(query)]
-    seen = set(urls)
+    """Return Google News RSS URLs for active queries plus deduplicated extra feeds.
+
+    When neither ``query`` nor ``queries`` is provided, uses ``DEFAULT_RSS_QUERIES``
+    covering both Argentina and Córdoba macroeconomics.
+    """
+    if queries is not None:
+        active_queries = list(queries)
+    elif query is not None:
+        active_queries = [query]
+    else:
+        active_queries = list(DEFAULT_RSS_QUERIES)
+
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    for q in active_queries:
+        rss_url = build_google_news_rss_url(q)
+        if rss_url not in seen:
+            urls.append(rss_url)
+            seen.add(rss_url)
 
     if extra_feeds:
         for raw_url in extra_feeds:
@@ -172,6 +294,34 @@ def get_default_rss_urls(
                 seen.add(cleaned)
 
     return urls
+
+
+def _normalize_search_text(text: str) -> str:
+    """Lowercase and strip accents/diacritics for deterministic keyword matching."""
+    decomposed = unicodedata.normalize("NFKD", text.lower())
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def is_macroeconomic_item(item: NewsItem) -> bool:
+    """Return True if ``item`` reflects macroeconomic news rather than single-company PR."""
+    haystack = _normalize_search_text(f"{item.title} {item.summary}")
+
+    macro_hits = sum(
+        1
+        for kw in _MACRO_KEYWORDS
+        if re.search(rf"\b{re.escape(kw)}\b", haystack) is not None
+    )
+    has_corporate_noise = any(pattern in haystack for pattern in _CORPORATE_NOISE_PATTERNS)
+
+    if has_corporate_noise and macro_hits < 2:
+        return False
+
+    return macro_hits >= 1
+
+
+def filter_macroeconomic_items(items: list[NewsItem]) -> list[NewsItem]:
+    """Filter ``items`` to retain only macroeconomic news stories in original order."""
+    return [item for item in items if is_macroeconomic_item(item)]
 
 
 def _extract_entry_timestamp(entry: Any) -> datetime | None:
@@ -667,6 +817,7 @@ class IngestSummary:
 
     discovered: int
     recent: int
+    macro_filtered: int
     deduplicated: int
     fetched: int
     written: int
@@ -740,12 +891,14 @@ def save_ingested_articles(
 def run_ingest(
     *,
     output_dir: Path = DEFAULT_INGEST_OUTPUT_DIR,
-    query: str = DEFAULT_RSS_QUERY,
+    query: str | None = None,
+    queries: list[str] | None = None,
     extra_feeds: list[str] | None = None,
     hours: int = DEFAULT_INGEST_HOURS,
     max_articles: int = DEFAULT_MAX_ARTICLES,
     delay_seconds: float = DEFAULT_REQUEST_DELAY_SECONDS,
     similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
+    macro_only: bool = True,
     now: datetime | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     client: httpx.Client | None = None,
@@ -758,11 +911,18 @@ def run_ingest(
     if delay_seconds < 0:
         raise ValueError("delay_seconds must be non-negative.")
 
-    feed_urls = get_default_rss_urls(query=query, extra_feeds=extra_feeds)
+    feed_urls = get_default_rss_urls(
+        query=query,
+        queries=queries,
+        extra_feeds=extra_feeds,
+    )
     discovered_items = fetch_rss_feeds(feed_urls, client=client)
     recent_items = filter_recent_items(discovered_items, hours=hours, now=now)
+    macro_items = (
+        filter_macroeconomic_items(recent_items) if macro_only else list(recent_items)
+    )
     deduped_items = deduplicate_items(
-        recent_items,
+        macro_items,
         similarity_threshold=similarity_threshold,
     )
     articles = fetch_articles(
@@ -787,6 +947,7 @@ def run_ingest(
     return IngestSummary(
         discovered=len(discovered_items),
         recent=len(recent_items),
+        macro_filtered=len(macro_items),
         deduplicated=len(deduped_items),
         fetched=len(articles),
         written=len(written_paths),
@@ -803,6 +964,7 @@ def format_ingest_summary(summary: IngestSummary) -> str:
             "=== MacroPulse Ingestion Summary ===",
             f"RSS entries discovered : {summary.discovered}",
             f"Recent entries kept    : {summary.recent}",
+            f"Macro-relevant kept    : {summary.macro_filtered}",
             f"After deduplication    : {summary.deduplicated}",
             f"Articles fetched       : {summary.fetched}",
             f"  Full text            : {summary.full_text}",
@@ -859,8 +1021,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--query",
         type=str,
-        default=DEFAULT_RSS_QUERY,
-        help=f"Google News RSS search query (default: {DEFAULT_RSS_QUERY!r}).",
+        default=None,
+        help=(
+            "Optional custom Google News RSS search query "
+            "(default: dual Argentina + Córdoba macroeconomic queries)."
+        ),
+    )
+    parser.add_argument(
+        "--all-topics",
+        action="store_true",
+        default=False,
+        help="Disable macroeconomic filtering and keep all RSS entries.",
     )
     parser.add_argument(
         "--extra-feed",
@@ -915,6 +1086,7 @@ def main(
             hours=args.hours,
             max_articles=args.max_articles,
             delay_seconds=args.delay,
+            macro_only=not args.all_topics,
             now=now,
             sleep_fn=sleep_fn,
             client=client,

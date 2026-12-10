@@ -15,6 +15,7 @@ from src.ingest import (
     DEFAULT_INGEST_HOURS,
     DEFAULT_INGEST_OUTPUT_DIR,
     DEFAULT_MAX_ARTICLES,
+    DEFAULT_RSS_QUERIES,
     DEFAULT_RSS_QUERY,
     IngestedArticle,
     IngestSummary,
@@ -24,12 +25,14 @@ from src.ingest import (
     fetch_article_content,
     fetch_articles,
     fetch_rss_feeds,
+    filter_macroeconomic_items,
     filter_recent_items,
     format_article_txt,
     get_daily_data_dir,
     get_default_rss_urls,
     headline_similarity,
     is_allowed_by_robots,
+    is_macroeconomic_item,
     main,
     normalize_url,
     parse_args,
@@ -626,7 +629,8 @@ def test_parse_args_defaults_and_overrides() -> None:
     assert defaults.date is None
     assert defaults.max_articles == DEFAULT_MAX_ARTICLES
     assert defaults.hours == DEFAULT_INGEST_HOURS
-    assert defaults.query == DEFAULT_RSS_QUERY
+    assert defaults.query is None
+    assert defaults.all_topics is False
     assert defaults.extra_feed == []
     assert get_daily_data_dir(date(2026, 12, 10)) == DEFAULT_INGEST_OUTPUT_DIR / "2026-12-10"
 
@@ -744,7 +748,7 @@ def test_main_end_to_end_ingests_deduplicates_and_writes_txt_files(
     now = datetime(2026, 12, 10, 15, 0, tzinfo=UTC)
 
     code = main(
-        ["--output-dir", str(out_dir), "--delay", "0"],
+        ["--output-dir", str(out_dir), "--query", "economía Córdoba", "--delay", "0"],
         client=mock_client,
         now=now,
         sleep_fn=lambda _: None,
@@ -754,13 +758,123 @@ def test_main_end_to_end_ingests_deduplicates_and_writes_txt_files(
     out = capsys.readouterr().out
     assert "=== MacroPulse Ingestion Summary ===" in out
     assert "RSS entries discovered : 2" in out
+    assert "Macro-relevant kept    : 2" in out
     assert "Full text            : 1" in out
     assert "Summary only         : 1" in out
     assert "Files written          : 2" in out
-    assert isinstance(IngestSummary(0, 0, 0, 0, 0, 0, 0, 0), IngestSummary)
+    assert isinstance(IngestSummary(0, 0, 0, 0, 0, 0, 0, 0, 0), IngestSummary)
 
     saved_files = sorted(out_dir.glob("*.txt"))
     assert len(saved_files) == 2
     contents = [p.read_text(encoding="utf-8") for p in saved_files]
     assert any("Access: full" in c and "URL: https://open.example.com/inflacion" in c for c in contents)
     assert any("Access: summary_only" in c and "URL: https://paywall.example.com/expo" in c for c in contents)
+
+
+# ---------------------------------------------------------------------------
+# Dual Argentina + Córdoba macro queries & single-company filter (#18)
+# ---------------------------------------------------------------------------
+
+
+def test_get_default_rss_urls_uses_dual_argentina_and_cordoba_queries_by_default() -> None:
+    urls = get_default_rss_urls()
+
+    assert len(DEFAULT_RSS_QUERIES) == 2
+    assert len(urls) == 2
+    assert all(u.startswith("https://news.google.com/rss/search?") for u in urls)
+    assert any("Argentina" in u for u in urls)
+    assert any("C%C3%B3rdoba" in u for u in urls)
+
+
+def test_is_macroeconomic_item_accepts_macro_and_rejects_single_company_noise() -> None:
+    arg_macro = NewsItem(
+        title="El BCRA mantuvo la tasa de interés y el dólar oficial cerró estable",
+        summary="El Banco Central busca consolidar reservas en Argentina.",
+        url="https://example.com/arg-macro",
+    )
+    cba_macro = NewsItem(
+        title="Recaudación: los dos motores de ingresos de Córdoba volvieron a caer",
+        summary="La actividad económica y los ingresos brutos mostraron desaceleración.",
+        url="https://example.com/cba-macro",
+    )
+    company_anniversary = NewsItem(
+        title="Pegasus Aero Group celebra sus 60 años en Córdoba con una flota renovada",
+        summary="La firma organizó un evento institucional por su aniversario.",
+        url="https://example.com/pegasus",
+    )
+    product_launch = NewsItem(
+        title="Empresa local lanza su nueva línea de helados con promoción bancaria",
+        summary="Descuento exclusivo durante el fin de semana.",
+        url="https://example.com/helados",
+    )
+
+    assert is_macroeconomic_item(arg_macro) is True
+    assert is_macroeconomic_item(cba_macro) is True
+    assert is_macroeconomic_item(company_anniversary) is False
+    assert is_macroeconomic_item(product_launch) is False
+
+    kept = filter_macroeconomic_items(
+        [arg_macro, company_anniversary, cba_macro, product_launch]
+    )
+    assert [i.url for i in kept] == [arg_macro.url, cba_macro.url]
+
+
+def test_main_filters_corporate_noise_by_default_and_allows_all_topics_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Economía</title>
+      <item>
+        <title>La inflación en Argentina bajó al 2,4% según el INDEC</title>
+        <link>https://open.example.com/inflacion-arg</link>
+        <pubDate>Thu, 10 Dec 2026 12:00:00 GMT</pubDate>
+        <description>El IPC nacional desaceleró.</description>
+      </item>
+      <item>
+        <title>Pegasus Aero Group celebra sus 60 años en Córdoba</title>
+        <link>https://open.example.com/pegasus</link>
+        <pubDate>Thu, 10 Dec 2026 11:00:00 GMT</pubDate>
+        <description>Evento corporativo por aniversario.</description>
+      </item>
+    </channel></rss>
+    """
+
+    def fake_get(url: str, **_kwargs: object) -> MagicMock:
+        if "news.google.com" in url:
+            return _make_response(200, rss_xml)
+        if url.endswith("/robots.txt"):
+            return _make_response(404)
+        return _make_response(200, "<html><body>short</body></html>")
+
+    mock_client = MagicMock(spec=httpx.Client)
+    mock_client.get.side_effect = fake_get
+    monkeypatch.setattr(ingest_module.trafilatura, "extract", lambda _h: None)
+
+    now = datetime(2026, 12, 10, 15, 0, tzinfo=UTC)
+
+    macro_dir = tmp_path / "macro_only"
+    assert main(
+        ["--output-dir", str(macro_dir), "--query", "economía", "--delay", "0"],
+        client=mock_client,
+        now=now,
+        sleep_fn=lambda _: None,
+    ) == 0
+    assert len(list(macro_dir.glob("*.txt"))) == 1
+
+    all_dir = tmp_path / "all_topics"
+    assert main(
+        [
+            "--output-dir",
+            str(all_dir),
+            "--query",
+            "economía",
+            "--all-topics",
+            "--delay",
+            "0",
+        ],
+        client=mock_client,
+        now=now,
+        sleep_fn=lambda _: None,
+    ) == 0
+    assert len(list(all_dir.glob("*.txt"))) == 2

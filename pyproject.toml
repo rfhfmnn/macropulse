@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "CLI tool that extracts structured economic news records from plain-text files using the Gemini API."
 requires-python = ">=3.11"
 dependencies = [
+    "google-genai>=3.9.0",
     "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
 ]
 
 [tool.pytest.ini_options]
